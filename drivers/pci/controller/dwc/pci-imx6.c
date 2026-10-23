@@ -57,6 +57,8 @@
 #define IMX95_PCIE_CLKREQ_OVERRIDE_VAL		BIT(9)
 #define IMX95_PCIE_SYS_AUX_PWR_DET		BIT(31)
 
+#define IMX95_PCIE_L1SS_CAP_OFF			0x160
+
 #define IMX95_PE0_GEN_CTRL_1			0x1050
 #define IMX95_PCIE_DEVICE_TYPE			GENMASK(3, 0)
 
@@ -1456,13 +1458,100 @@ static const struct dw_pcie_ops dw_pcie_ops = {
 	.stop_link = imx_pcie_stop_link,
 };
 
+/*
+ * Stop the i.MX95 endpoint from advertising ASPM L1, L1 PM Substates
+ * and D3cold-PME. Needed because advertising these lets the link enter
+ * L1/D3cold low-power states, where the i.MX95 EP can get stuck and
+ * break communication with the root complex (esp intel x86)
+ */
+static void imx95_pcie_disable_l1_and_d3cold(struct dw_pcie *pci)
+{
+	u32 lnkcap, l1ss_cap, pmcap;
+	u16 cap, l1ss;
+	bool ok = true;
+
+	dw_pcie_dbi_ro_wr_en(pci);
+
+	/* 1. LNKCAP: stop advertising ASPM L1 (bits [11]). */
+	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (cap) {
+		lnkcap = dw_pcie_readl_dbi(pci, cap + PCI_EXP_LNKCAP);
+		lnkcap &= ~PCI_EXP_LNKCAP_ASPM_L1;
+		dw_pcie_writel_dbi(pci, cap + PCI_EXP_LNKCAP, lnkcap);
+	}
+
+	/* 2. L1SS Capability (0x164): clear all L1 PM Substate support bits.
+	 *    find_ext_capability can return 0 this early in EP init, so fall
+	 *    back to the known i.MX95 offset (RM: L1SS header at 0x160). */
+	l1ss = dw_pcie_find_ext_capability(pci, PCI_EXT_CAP_ID_L1SS);
+	if (!l1ss)
+		l1ss = IMX95_PCIE_L1SS_CAP_OFF;
+
+	l1ss_cap = dw_pcie_readl_dbi(pci, l1ss + PCI_L1SS_CAP);  /* +0x04 -> 0x164 */
+	l1ss_cap &= ~(PCI_L1SS_CAP_PCIPM_L1_2 |
+		      PCI_L1SS_CAP_PCIPM_L1_1 |
+		      PCI_L1SS_CAP_ASPM_L1_2  |
+		      PCI_L1SS_CAP_ASPM_L1_1  |
+		      PCI_L1SS_CAP_L1_PM_SS);
+	dw_pcie_writel_dbi(pci, l1ss + PCI_L1SS_CAP, l1ss_cap);
+
+
+	/* 3. PM Capabilities (PMC, upper 16 bits of PM cap dword):
+	 *    stop advertising PME from D3cold -> clear PMC bit15
+	 *    (dword bit31). PM cap is found via the std PM cap pointer. */
+	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_PM);
+	if (cap) {
+		pmcap = dw_pcie_readl_dbi(pci, cap);        /* PMC in [31:16] */
+		pmcap &= ~(PCI_PM_CAP_PME_D3cold << 16);    /* clear D3cold PME */
+		dw_pcie_writel_dbi(pci, cap, pmcap);
+	}
+
+	dw_pcie_dbi_ro_wr_dis(pci);
+
+	/* Read-back verification across all three — conclusive in dmesg.*/
+	if (cap) {
+		pmcap = dw_pcie_readl_dbi(pci, cap);
+		if (pmcap & (PCI_PM_CAP_PME_D3cold << 16)) {
+			ok = false;
+			dev_warn(pci->dev, "imx95: D3cold PME clear did not stick (PMC=0x%08x)\n",
+				 pmcap);
+		}
+	}
+
+	/* Read-back verification (dmesg tells you immediately if a write
+	 * was reverted by a later reset / wrong stage). */
+	l1ss_cap = dw_pcie_readl_dbi(pci, l1ss + PCI_L1SS_CAP);
+	if (l1ss_cap & (PCI_L1SS_CAP_PCIPM_L1_2 | PCI_L1SS_CAP_PCIPM_L1_1 |
+				PCI_L1SS_CAP_ASPM_L1_2  | PCI_L1SS_CAP_ASPM_L1_1  |
+				PCI_L1SS_CAP_L1_PM_SS)) {
+		ok = false;
+		dev_warn(pci->dev, "imx95: L1SS cap clear did not stick (off=0x%x, cap=0x%08x)\n",
+				l1ss, l1ss_cap);
+	}
+
+	cap = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+	if (cap && (dw_pcie_readl_dbi(pci, cap + PCI_EXP_LNKCAP) & PCI_EXP_LNKCAP_ASPM_L1)) {
+		ok = false;
+		dev_warn(pci->dev, "imx95: LNKCAP ASPM L1 clear did not stick\n");
+	}
+
+	if (ok)
+		dev_info(pci->dev, "imx95: ASPM L1 / L1SS / D3cold-PME advertisement disabled\n");
+
+}
+
 static void imx_pcie_ep_init(struct dw_pcie_ep *ep)
 {
 	enum pci_barno bar;
 	struct dw_pcie *pci = to_dw_pcie_from_ep(ep);
+	struct imx_pcie *imx_pcie = to_imx_pcie(pci);
 
 	for (bar = BAR_0; bar <= BAR_5; bar++)
 		dw_pcie_ep_reset_bar(pci, bar);
+
+	if (IS_ENABLED(CONFIG_PCI_IMX6_EP_DISABLE_L1_D3COLD) &&
+	    imx_pcie->drvdata->variant == IMX95_EP)
+		imx95_pcie_disable_l1_and_d3cold(pci);
 }
 
 static int imx_pcie_ep_raise_irq(struct dw_pcie_ep *ep, u8 func_no,

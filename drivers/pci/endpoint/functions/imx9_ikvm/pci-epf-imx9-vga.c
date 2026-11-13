@@ -58,6 +58,7 @@
 
 /* EDID sysfs path and size */
 #define EDID_PATH	"/sys/class/drm/card0-HDMI-A-1/edid"
+#define REMOTE_EDID_PATH	"/etc/kvm/remote_edid"
 #define EDID_BASE_SIZE 128
 #define EDID_MAX_SIZE 1024
 #define EDID_SIZE 256   // for default edid
@@ -82,6 +83,7 @@
 #define COMMAND_START_STREAM		BIT(10)
 #define COMMAND_STOP_STREAM		BIT(11)
 #define COMMAND_FRAME_READ		BIT(12)
+#define COMMAND_VGA_UNBIND		BIT(13)
 
 /* Status bits */
 #define STATUS_READ_SUCCESS		BIT(0)
@@ -101,6 +103,7 @@
 #define STATUS_HOTPLUG		BIT(14)
 #define STATUS_FB_READ_SUCCESS		BIT(15)
 #define STATUS_FB_READ_FAIL			BIT(16)
+#define STATUS_REMOTE_ONLY			BIT(17)
 
 #define FLAG_USE_DMA			BIT(0)
 #define TIMER_RESOLUTION		1
@@ -117,7 +120,7 @@ static phys_addr_t vram_phys;
 static size_t      vram_size;
 static uint64_t    vram_fb_offset;
 static uint64_t    vram_fb_addr;
-
+static uint64_t    vga_unbind;
 static struct workqueue_struct *kpciimx9vga_workqueue;
 
 static bool hotplug_detected;
@@ -283,7 +286,12 @@ struct pci_epf_imx9_vga_reg {
 	__le32 doorbell_offset;
 	__le32 doorbell_data;
 	__le32 hotplug_detect;
+	__le32 remote_only;
+	__le32 vga_unbind;
 } __packed;
+
+static void epf_imx9_vga_raise_irq(struct pci_epf_imx9_vga *epf_imx9_vga,
+			       struct pci_epf_imx9_vga_reg *reg);
 
 /* PCI configuration header: VGA class display device */
 static struct pci_epf_header imx9_vga_header = {
@@ -738,7 +746,7 @@ static bool epf_imx9_vga_free_bar(struct pci_epf *epf, enum pci_barno bar,
 /* EDID helpers                                                         */
 /* ------------------------------------------------------------------ */
 
-static int epf_imx9_vga_read_edid_sysfs(u8 **edid_buf, size_t *edid_size)
+static int epf_imx9_vga_read_edid_sysfs(const char* path, u8 **edid_buf, size_t *edid_size)
 {
 	struct file *filp;
     loff_t pos = 0;
@@ -748,7 +756,7 @@ static int epf_imx9_vga_read_edid_sysfs(u8 **edid_buf, size_t *edid_size)
 	size_t size;
 	u8 ext_count;
 
-    filp = filp_open(EDID_PATH, O_RDONLY, 0);
+    filp = filp_open(path, O_RDONLY, 0);
     if (IS_ERR(filp))
         return PTR_ERR(filp);
 
@@ -953,11 +961,16 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 	size_t edid_size = 0;
 	size_t bar1_size;
 	struct edid_resolution res = {0};
+	struct pci_epf_imx9_vga_reg *reg;
+	enum pci_barno ctrl_bar;
 
 	if (!epf_imx9_vga->reg[BAR_1]) {
 		pr_err("pci-epf-imx9-vga: BAR1 not mapped\n");
 		return;
 	}
+
+	ctrl_bar = epf_imx9_vga->ctrl_reg_bar;
+	reg = epf_imx9_vga->reg[ctrl_bar];
 
     bar1 = (u8 *)epf_imx9_vga->reg[BAR_1];
     bar1_size = epf_imx9_vga->epf->bar[BAR_1].size;
@@ -984,19 +997,32 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 	else
 		pr_info("Detected DT          : Unknown\n");
 
-	ret = epf_imx9_vga_read_edid_sysfs(&edid, &edid_size);
+	ret = epf_imx9_vga_read_edid_sysfs(EDID_PATH, &edid, &edid_size);
 	if (ret) {
 		pr_warn("pci-epf-imx9-vga: Display EDID not found\n");
-		pr_info("pci-epf-imx9-vga: Using fallback %s EDID\n",
-			cfg->display == DISPLAY_4K ? "4K" : "1080p");
+		ret = epf_imx9_vga_read_edid_sysfs(REMOTE_EDID_PATH, &edid, &edid_size);
+		if (ret) {
+			pr_warn("pci-epf-imx9-vga: Remote Display EDID not found\n");
+			pr_info("pci-epf-imx9-vga: Using fallback %s EDID\n",
+				cfg->display == DISPLAY_4K ? "4K" : "1080p");
 
-		if (cfg->display == DISPLAY_4K)
-			memcpy(bar1, default_edid_4k, EDID_SIZE);
-		else
-			memcpy(bar1, default_edid_1080p, EDID_SIZE);
-
+			if (cfg->display == DISPLAY_4K){
+				WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
+				memcpy(bar1, default_edid_4k, EDID_SIZE);
+				epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+			} else {
+				memcpy(bar1, default_edid_1080p, EDID_SIZE);
+				WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
+				epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+			}
+			goto done;
+		}
+		pr_info("pci-epf-imx9-vga: Remote Display EDID found\n");
+		memcpy(bar1, edid, edid_size);
+		WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
 		goto done;
 	}
+	pr_info("pci-epf-imx9-vga: local Display EDID found\n");
 
     if (edid_size > bar1_size) {
         pr_warn("pci-epf-imx9-vga: EDID size (%zu) exceeds BAR1 size (%zu), truncating\n",
@@ -1152,7 +1178,7 @@ static void epf_imx9_vga_print_rate(struct pci_epf_imx9_vga *epf_imx9_vga,
 	if (ns)
 		rate = div64_u64(size * NSEC_PER_SEC, ns * 1000);
 
-	dev_info(&epf_imx9_vga->epf->dev,
+	dev_dbg(&epf_imx9_vga->epf->dev,
 		 "%s => Size: %llu B, DMA: %s, Time: %llu.%09u s, Rate: %llu KB/s\n",
 		 op, size, dma ? "YES" : "NO",
 		 (u64)ts.tv_sec, (u32)ts.tv_nsec, rate);
@@ -1275,6 +1301,8 @@ static void epf_imx9_vga_raise_irq(struct pci_epf_imx9_vga *epf_imx9_vga,
 
 	if (reg->hotplug_detect)
 		status |= STATUS_HOTPLUG;
+	else if(reg->remote_only)
+		status |= STATUS_REMOTE_ONLY;
 	else
 		status |= STATUS_IRQ_RAISED;
 
@@ -1341,6 +1369,11 @@ static void epf_imx9_vga_cmd_handler(struct work_struct *work)
 	case COMMAND_FRAME_READ:
 		epf_imx9_vga_frame_read(epf_imx9_vga, reg);
 		epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+		break;
+	case COMMAND_VGA_UNBIND:
+		vga_unbind = reg->vga_unbind;
+		epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+		dev_info(dev, "pci-epf-imx9-vga: bind status : %d  (%s) \n",vga_unbind, vga_unbind ? "unbind": "bind");
 		break;
 	case COMMAND_CHANGE_RESOLUTION:
 	{
@@ -1938,6 +1971,11 @@ static int param_set_hotplug_detected(const char *val,
 	bool connected;
 	char buf[64];
 
+	if(vga_unbind)
+	{
+		pr_warn("pci-epf-imx9-vga: RC is unbind\n");
+		return 0;
+	}
 	/* Strip trailing whitespace/newline from sysfs write */
 	strscpy(buf, val, sizeof(buf));
 	strim(buf);
@@ -1982,7 +2020,7 @@ static int param_set_hotplug_detected(const char *val,
 	} else {
 		pr_info("pci-epf-imx9-vga: HDMI hotplug: disconnected\n");
 		/* Signal disconnected to RC via BAR0 hotplug_detect field */
-		WRITE_ONCE(reg->hotplug_detect, cpu_to_le32(0));
+		WRITE_ONCE(reg->hotplug_detect, cpu_to_le32(2));
 	}
 
 	pr_info("pci-epf-imx9-vga: hotplug_detect=%u, raising IRQ\n",

@@ -1300,9 +1300,9 @@ static void epf_imx9_vga_raise_irq(struct pci_epf_imx9_vga *epf_imx9_vga,
 	int count;
 
 	if (reg->hotplug_detect)
-		status |= STATUS_HOTPLUG;
+		status |= STATUS_HOTPLUG | STATUS_IRQ_RAISED;
 	else if(reg->remote_only)
-		status |= STATUS_REMOTE_ONLY;
+		status |= STATUS_REMOTE_ONLY | STATUS_IRQ_RAISED;
 	else
 		status |= STATUS_IRQ_RAISED;
 

@@ -101,18 +101,21 @@ static int p3h2x4x_configure_tp(struct device *dev)
 {
 	struct p3h2x4x_i3c_hub_dev *hub = dev_get_drvdata(dev);
 	struct p3h2x4x *p3h2x4x = dev_get_drvdata(dev->parent);
-	u8 mode = 0, smbus = 0, pullup = 0, target_port = 0;
+	u8 smbus = 0, pullup = 0, target_port = 0;
 	u8 tp_mask;
 	int tp, ret;
 
 	for (tp = 0; tp < p3h2x4x->num_target_ports; tp++) {
-		pullup |= hub->hub_config.tp_config[tp].pullup_en ? P3H2X4X_SET_BIT(tp) : 0;
-		mode |= (hub->hub_config.tp_config[tp].mode != P3H2X4X_TP_MODE_I3C) ?
-			P3H2X4X_SET_BIT(tp) : 0;
-		smbus |= (hub->hub_config.tp_config[tp].mode == P3H2X4X_TP_MODE_SMBUS) ?
-			 P3H2X4X_SET_BIT(tp) : 0;
-		target_port |= (hub->tp_bus[tp].tp_mask == P3H2X4X_SET_BIT(tp)) ?
-			       hub->tp_bus[tp].tp_mask : 0;
+		const struct tp_configuration *conf = &hub->hub_config.tp_config[tp];
+
+		if (conf->pullup_en)
+			pullup |= P3H2X4X_SET_BIT(tp);
+
+		if (conf->mode == P3H2X4X_TP_MODE_SMBUS)
+			smbus |= P3H2X4X_SET_BIT(tp);
+
+		if (hub->tp_bus[tp].tp_mask == P3H2X4X_SET_BIT(tp))
+			target_port |= P3H2X4X_SET_BIT(tp);
 	}
 
 	/* Only touch the bits for the target ports this variant provides. */
@@ -122,7 +125,14 @@ static int p3h2x4x_configure_tp(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = regmap_update_bits(hub->regmap, P3H2X4X_TP_IO_MODE_CONF, tp_mask, mode);
+	/*
+	 * Configure the target port (TP) in I2C transparent mode with open-drain/
+	 * push-pull (OD/PP) signaling.
+	 *
+	 * Testing shows this is more reliable when the device connected to the TP
+	 * is I3C-capable.
+	 */
+	ret = regmap_update_bits(hub->regmap, P3H2X4X_TP_IO_MODE_CONF, tp_mask, smbus);
 	if (ret)
 		return ret;
 
@@ -140,7 +150,7 @@ static int p3h2x4x_configure_tp(struct device *dev)
 	return regmap_update_bits(hub->regmap, P3H2X4X_TP_ENABLE, tp_mask, target_port);
 }
 
-static int p3h2x4x_configure_hw(struct device *dev)
+static int p3h2x4x_configure_hw(struct device *dev, bool has_i2c_ports)
 {
 	struct p3h2x4x_i3c_hub_dev *hub = dev_get_drvdata(dev);
 	struct p3h2x4x *p3h2x4x = dev_get_drvdata(dev->parent);
@@ -150,6 +160,19 @@ static int p3h2x4x_configure_hw(struct device *dev)
 	if (ret)
 		return ret;
 
+	/*
+	 * Register the network release after the supplies and before
+	 * p3h2x4x_configure_tp() requests the hub network. On probe failure or
+	 * removal it then runs after the I2C mux adapters are deleted and
+	 * before the supplies are disabled.
+	 */
+	if (has_i2c_ports) {
+		ret = devm_add_action_or_reset(dev, p3h2x4x_release_i2c_network,
+					       hub);
+		if (ret)
+			return ret;
+	}
+
 	/* Protect the unlock-modify-lock sequence with the shared MFD lock */
 	scoped_guard(mutex, &p3h2x4x->protected_reg_lock) {
 		ret = regmap_write(hub->regmap, P3H2X4X_DEV_REG_PROTECTION_CODE,
@@ -157,7 +180,14 @@ static int p3h2x4x_configure_hw(struct device *dev)
 		if (ret)
 			break;
 
-		ret = p3h2x4x_configure_pullup(dev);
+		/*
+		 * Disconnects the target ports and sets up the controller port
+		 * for transparent I2C first, so no port is connected while the
+		 * pull-up, drive strength and I/O mode are changed.
+		 */
+		ret = p3h2x4x_configure_i2c_mode(hub);
+		if (!ret)
+			ret = p3h2x4x_configure_pullup(dev);
 		if (!ret)
 			ret = p3h2x4x_configure_io_strength(dev);
 		if (!ret)
@@ -172,6 +202,17 @@ static int p3h2x4x_configure_hw(struct device *dev)
 	return ret;
 }
 
+/*
+ * Only "i3c", "i2c" and "smbus" children describe target ports. Any other
+ * child, for example the MFD "regulators" container, is not a target port.
+ */
+static bool p3h2x4x_is_target_port_node(const struct device_node *node)
+{
+	return of_node_name_eq(node, "i3c") ||
+	       of_node_name_eq(node, "i2c") ||
+	       of_node_name_eq(node, "smbus");
+}
+
 static void p3h2x4x_get_target_port_dt_conf(struct device *dev,
 					    const struct device_node *node)
 {
@@ -180,6 +221,9 @@ static void p3h2x4x_get_target_port_dt_conf(struct device *dev,
 	u64 tp_port;
 
 	for_each_available_child_of_node_scoped(node, dev_node) {
+		if (!p3h2x4x_is_target_port_node(dev_node))
+			continue;
+
 		if (of_property_read_reg(dev_node, 0, &tp_port, NULL))
 			continue;
 
@@ -202,23 +246,32 @@ static int p3h2x4x_parse_tp_dt_settings(struct device *dev,
 					struct tp_configuration tp_config[])
 {
 	struct p3h2x4x *p3h2x4x = dev_get_drvdata(dev->parent);
+	u8 seen = 0;
 	u64 id;
 	int ret;
 
 	for_each_available_child_of_node_scoped(node, tp_node) {
 		enum p3h2x4x_tp_mode mode;
 
-		/*
-		 * Only "i3c" and "smbus" children describe target ports. Skip any
-		 * other child (for example the MFD "regulators" container), which
-		 * has no "reg" property.
-		 */
-		if (of_node_name_eq(tp_node, "i3c"))
-			mode = P3H2X4X_TP_MODE_I3C;
-		else if (of_node_name_eq(tp_node, "smbus"))
-			mode = P3H2X4X_TP_MODE_SMBUS;
-		else
+		if (!p3h2x4x_is_target_port_node(tp_node))
 			continue;
+
+		/* Reject port types the upstream transport cannot serve. */
+		if (of_node_name_eq(tp_node, "i3c")) {
+			if (!p3h2x4x->i3cdev)
+				return dev_err_probe(dev, -EINVAL,
+						     "%pOF: I3C target port requires an I3C upstream bus\n",
+						     tp_node);
+			mode = P3H2X4X_TP_MODE_I3C;
+		} else if (of_node_name_eq(tp_node, "i2c")) {
+			if (p3h2x4x->i3cdev)
+				return dev_err_probe(dev, -EINVAL,
+						     "%pOF: transparent I2C target port requires an I2C upstream bus\n",
+						     tp_node);
+			mode = P3H2X4X_TP_MODE_I2C;
+		} else {
+			mode = P3H2X4X_TP_MODE_SMBUS;
+		}
 
 		ret = of_property_read_reg(tp_node, 0, &id, NULL);
 		if (ret)
@@ -230,6 +283,17 @@ static int p3h2x4x_parse_tp_dt_settings(struct device *dev,
 			return dev_err_probe(dev, -EINVAL,
 					     "Invalid target port index %llu\n",
 					     id);
+
+		/*
+		 * One port can only have one type. A second node with the same
+		 * reg would also be bound by the framework instead of the node
+		 * that configured the port.
+		 */
+		if (seen & BIT(id))
+			return dev_err_probe(dev, -EINVAL,
+					     "Duplicate target port %llu in %pOF\n",
+					     id, tp_node);
+		seen |= BIT(id);
 
 		tp_config[id].mode = mode;
 		tp_config[id].pullup_en =
@@ -427,6 +491,7 @@ static int p3h2x4x_i3c_hub_probe(struct platform_device *pdev)
 	struct p3h2x4x *p3h2x4x = dev_get_drvdata(pdev->dev.parent);
 	struct p3h2x4x_i3c_hub_dev *p3h2x4x_i3c_hub;
 	struct device *dev = &pdev->dev;
+	bool has_i2c_ports = false;
 	struct device_node *node;
 	char hub_id[64];
 	int ret, i;
@@ -437,6 +502,13 @@ static int p3h2x4x_i3c_hub_probe(struct platform_device *pdev)
 
 	p3h2x4x_i3c_hub->regmap = p3h2x4x->regmap;
 	p3h2x4x_i3c_hub->dev = dev;
+
+	if (!p3h2x4x->i3cdev) {
+		p3h2x4x_i3c_hub->i2c_client = i2c_verify_client(dev->parent);
+		if (!p3h2x4x_i3c_hub->i2c_client)
+			return dev_err_probe(dev, -ENODEV,
+					     "Parent is neither an I3C nor an I2C device\n");
+	}
 
 	platform_set_drvdata(pdev, p3h2x4x_i3c_hub);
 	device_set_of_node_from_dev(dev, dev->parent);
@@ -470,7 +542,15 @@ static int p3h2x4x_i3c_hub_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = p3h2x4x_configure_hw(dev);
+	for (i = 0; i < p3h2x4x->num_target_ports; i++) {
+		if (p3h2x4x_i3c_hub->hub_config.tp_config[i].mode ==
+		    P3H2X4X_TP_MODE_I2C) {
+			has_i2c_ports = true;
+			break;
+		}
+	}
+
+	ret = p3h2x4x_configure_hw(dev, has_i2c_ports);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to configure the HUB\n");
 
@@ -503,10 +583,8 @@ static int p3h2x4x_i3c_hub_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(dev, ret, "Failed to register i3c bus\n");
 	} else {
-		struct i2c_client *client = to_i2c_client(pdev->dev.parent);
-
 		snprintf(hub_id, sizeof(hub_id), "i3c-hub-device-%d",
-			 client->adapter->nr);
+			 p3h2x4x_i3c_hub->i2c_client->adapter->nr);
 	}
 
 	/* Register virtual I2C adapters for SMBus target ports */
@@ -517,6 +595,11 @@ static int p3h2x4x_i3c_hub_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev,
 				       p3h2x4x_unregister_smbus_adapters_action,
 				       p3h2x4x_i3c_hub);
+	if (ret)
+		return ret;
+
+	/* Register I2C mux channels for transparent I2C target ports */
+	ret = p3h2x4x_tp_i2c_algo(p3h2x4x_i3c_hub);
 	if (ret)
 		return ret;
 

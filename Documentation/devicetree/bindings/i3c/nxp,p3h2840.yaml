@@ -22,7 +22,8 @@ description: |
   3. P3H2840/ P3H2841 are 8 port I3C hub with eight Target Ports.
   4. P3H2440/ P3H2441 are 4 port I3C hub with four Target Ports.
      Target ports can be configured as SMBus or I3C and connect to
-     peripherals.
+     peripherals. When the hub is on an I2C bus, target ports can also
+     be configured as transparent I2C buses.
 
 properties:
   compatible:
@@ -165,6 +166,32 @@ patternProperties:
     required:
       - reg
 
+  "^i2c@[0-7]$":
+    type: object
+    $ref: /schemas/i2c/i2c-controller.yaml#
+    unevaluatedProperties: false
+    description:
+      Target Port operating as a transparent I2C bus. The port is connected
+      to the hub network only while one of its devices is accessed, so the
+      devices answer directly on the upstream bus. Only supported when the
+      hub is attached to an I2C bus.
+
+    properties:
+      reg:
+        description:
+          The I3C HUB Target Port number.
+        items:
+          - minimum: 0
+            maximum: 7
+
+      nxp,pullup-enable:
+        type: boolean
+        description:
+          Enables the on-die pull-up for Target Port.
+
+    required:
+      - reg
+
 allOf:
   - if:
       properties:
@@ -185,8 +212,14 @@ allOf:
             reg:
               items:
                 - maximum: 3
+        "^i2c@[0-3]$":
+          properties:
+            reg:
+              items:
+                - maximum: 3
         "^i3c@[4-7]$": false
         "^smbus@[4-7]$": false
+        "^i2c@[4-7]$": false
 
 unevaluatedProperties: false
 
@@ -319,6 +352,18 @@ examples:
                 #address-cells = <1>;
                 #size-cells = <0>;
                 nxp,pullup-enable;
+            };
+
+            i2c@2 {
+                reg = <0x2>;
+                #address-cells = <1>;
+                #size-cells = <0>;
+                nxp,pullup-enable;
+
+                rtc@51 {
+                    compatible = "nxp,pcf85063a";
+                    reg = <0x51>;
+                };
             };
         };
     };

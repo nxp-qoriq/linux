@@ -1712,30 +1712,67 @@ static void i3c_master_detach_i3c_dev(struct i3c_dev_desc *dev)
 	list_del(&dev->common.node);
 }
 
+/**
+ * i3c_master_attach_i2c_dev_controller_locked() - Attach I2C device
+ *						   to controller
+ * @dev: I2C device descriptor
+ *
+ * Attach controller-specific state without adding the device to
+ * the controller's device list or reserving its address.
+ *
+ * Context: The caller must ensure appropriate bus serialization.
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int i3c_master_attach_i2c_dev_controller_locked(struct i2c_dev_desc *dev)
+{
+	struct i3c_master_controller *master = i2c_dev_get_master(dev);
+
+	if (master->ops->attach_i2c_dev)
+		return master->ops->attach_i2c_dev(dev);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(i3c_master_attach_i2c_dev_controller_locked);
+
 static int i3c_master_attach_i2c_dev(struct i3c_master_controller *master,
 				     struct i2c_dev_desc *dev)
 {
 	int ret;
 
-	if (master->ops->attach_i2c_dev) {
-		ret = master->ops->attach_i2c_dev(dev);
-		if (ret)
-			return ret;
-	}
+	ret = i3c_master_attach_i2c_dev_controller_locked(dev);
+	if (ret)
+		return ret;
 
 	list_add_tail(&dev->common.node, &master->bus.devs.i2c);
 
 	return 0;
 }
 
-static void i3c_master_detach_i2c_dev(struct i2c_dev_desc *dev)
+/**
+ * i3c_master_detach_i2c_dev_controller_locked() - Detach I2C device
+ *						   from controller
+ * @dev: I2C device descriptor
+ *
+ * Release controller-specific state without removing the device
+ * from the controller's device list or releasing its address.
+ *
+ * Context: The caller must ensure appropriate bus serialization.
+ */
+void i3c_master_detach_i2c_dev_controller_locked(struct i2c_dev_desc *dev)
 {
 	struct i3c_master_controller *master = i2c_dev_get_master(dev);
 
-	list_del(&dev->common.node);
-
 	if (master->ops->detach_i2c_dev)
 		master->ops->detach_i2c_dev(dev);
+}
+EXPORT_SYMBOL_GPL(i3c_master_detach_i2c_dev_controller_locked);
+
+static void i3c_master_detach_i2c_dev(struct i2c_dev_desc *dev)
+{
+	list_del(&dev->common.node);
+
+	i3c_master_detach_i2c_dev_controller_locked(dev);
 }
 
 static int i3c_master_early_i3c_dev_add(struct i3c_master_controller *master,
@@ -2530,6 +2567,31 @@ static int of_populate_i3c_bus(struct i3c_master_controller *master)
 	return 0;
 }
 
+/**
+ * i2c_dev_do_xfers_locked() - Execute I2C transfers
+ * @dev: I2C device descriptor
+ * @xfers: Array of I2C messages
+ * @nxfers: Number of messages
+ *
+ * Execute I2C transfers using the controller associated with
+ * the device descriptor.
+ *
+ * Context: The caller must hold the bus lock.
+ *
+ * Return: 0 on success, a negative error code otherwise.
+ */
+int i2c_dev_do_xfers_locked(struct i2c_dev_desc *dev,
+			    struct i2c_msg *xfers, int nxfers)
+{
+	struct i3c_master_controller *master = i2c_dev_get_master(dev);
+
+	if (!master->ops->i2c_xfers)
+		return -EOPNOTSUPP;
+
+	return master->ops->i2c_xfers(dev, xfers, nxfers);
+}
+EXPORT_SYMBOL_GPL(i2c_dev_do_xfers_locked);
+
 static int i3c_master_i2c_adapter_xfer(struct i2c_adapter *adap,
 				       struct i2c_msg *xfers, int nxfers)
 {
@@ -2556,7 +2618,7 @@ static int i3c_master_i2c_adapter_xfer(struct i2c_adapter *adap,
 	if (!dev)
 		ret = -ENOENT;
 	else
-		ret = master->ops->i2c_xfers(dev, xfers, nxfers);
+		ret = i2c_dev_do_xfers_locked(dev, xfers, nxfers);
 	i3c_bus_normaluse_unlock(&master->bus);
 
 	return ret ? ret : nxfers;

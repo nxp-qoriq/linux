@@ -4,8 +4,13 @@ config P3H2X4X_I3C_HUB
 	tristate "NXP P3H2X4X I3C HUB support"
 	depends on MFD_P3H2X4X
 	select I3C_HUB
+	select I2C_MUX
 	help
 	  This enables support for NXP P3H244x/P3H284x I3C HUB. These hubs
 	  connect to a host via I3C/I2C/SMBus and allow communication with
 	  multiple downstream peripherals. Say Y or M here to enable the
 	  P3H2x4x I3C HUB driver.
+
+	  When the hub is attached to an I2C bus, target ports described as
+	  "i2c@N" in the device tree are exposed as transparent I2C buses
+	  through an I2C mux.

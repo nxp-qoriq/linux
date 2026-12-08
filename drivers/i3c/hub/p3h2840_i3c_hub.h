@@ -34,6 +34,8 @@
 
 /* Device Configuration Registers */
 #define P3H2X4X_CP_CONF						0x11
+#define P3H2X4X_CP_OD_ONLY					BIT(4)
+#define P3H2X4X_CP_OD_MANUAL					BIT(3)
 #define P3H2X4X_TP_ENABLE					0x12
 
 #define P3H2X4X_DEV_CONF					0x13
@@ -51,6 +53,10 @@
 #define P3H2X4X_CP1_IO_STRENGTH(x)	\
 		FIELD_PREP(P3H2X4X_CP1_IO_STRENGTH_MASK, x)
 #define P3H2X4X_IO_STRENGTH_MASK					GENMASK(7, 0)
+
+#define P3H2X4X_NET_MODE_CONF					0x15
+#define P3H2X4X_NET_ALWAYS_I3C					BIT(5)
+#define P3H2X4X_NET_PROTOCOL					BIT(2)
 
 #define P3H2X4X_TP_IO_MODE_CONF					0x17
 #define P3H2X4X_TP_SMBUS_AGNT_EN				0x18
@@ -282,6 +288,7 @@ enum p3h2x4x_rcv_buf {
 enum p3h2x4x_tp_mode {
 	P3H2X4X_TP_MODE_I3C,
 	P3H2X4X_TP_MODE_SMBUS,
+	P3H2X4X_TP_MODE_I2C,
 };
 
 struct tp_configuration {
@@ -351,6 +358,35 @@ int p3h2x4x_tp_smbus_algo(struct p3h2x4x_i3c_hub_dev *p3h2x4x_i3c_hub);
  * Return: 0 in case of success, negative error code on failure.
  */
 int p3h2x4x_tp_i3c_algo(struct p3h2x4x_i3c_hub_dev *p3h2x4x_i3c_hub);
+
+/**
+ * p3h2x4x_configure_i2c_mode - prepare the hub for transparent I2C target ports.
+ * @hub: P3H2x4x hub device.
+ *
+ * Must be called with the protected registers unlocked and before the target
+ * port electrical configuration is changed. Does nothing if no target port is
+ * configured as transparent I2C.
+ *
+ * Return: 0 in case of success, negative error code on failure.
+ */
+int p3h2x4x_configure_i2c_mode(struct p3h2x4x_i3c_hub_dev *hub);
+
+/**
+ * p3h2x4x_tp_i2c_algo - register I2C mux channels for transparent I2C target ports.
+ * @hub: P3H2x4x hub device.
+ *
+ * Return: 0 in case of success, negative error code on failure.
+ */
+int p3h2x4x_tp_i2c_algo(struct p3h2x4x_i3c_hub_dev *hub);
+
+/**
+ * p3h2x4x_release_i2c_network - disconnect target ports and release the network.
+ * @data: P3H2x4x hub device.
+ *
+ * devm action used to undo the network ownership request made for transparent
+ * I2C target ports.
+ */
+void p3h2x4x_release_i2c_network(void *data);
 
 /**
  * p3h2x4x_ibi_handler - IBI handler.

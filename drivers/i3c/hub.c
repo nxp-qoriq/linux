@@ -24,6 +24,22 @@ struct i3c_hub_dev_data {
 	struct i3c_dev_desc parent_desc;
 };
 
+/**
+ * struct i3c_hub_i2c_dev_data - Per-downstream-I2C-device hub state
+ * @parent_desc: Parent-facing I2C descriptor whose master points at the
+ *		 physical parent controller, used to forward controller-specific
+ *		 operations and transfers there.
+ *
+ * A legacy I2C device behind a hub port is electrically on the parent bus
+ * once the port is connected. The logical descriptor on the virtual hub bus
+ * keeps its master aimed at the virtual hub controller; this separate
+ * descriptor lets the physical controller own the address slot and carry the
+ * transfers.
+ */
+struct i3c_hub_i2c_dev_data {
+	struct i2c_dev_desc parent_desc;
+};
+
 /*
  * All i3c_bus rw_semaphores are initialized from a single call site in the
  * I3C core, so lockdep assigns them one shared class. When a hub forwards an
@@ -397,17 +413,107 @@ static int i3c_hub_master_priv_xfers(struct i3c_dev_desc *dev,
 
 static int i3c_hub_attach_i2c_dev(struct i2c_dev_desc *dev)
 {
-	return -EOPNOTSUPP;
+	struct i3c_master_controller *controller = i2c_dev_get_master(dev);
+	struct i3c_hub_controller *hub_controller = dev_get_drvdata(&controller->dev);
+	struct i3c_master_controller *parent;
+	struct i3c_hub_i2c_dev_data *data;
+	int ret;
+
+	if (!hub_controller || !hub_controller->parent)
+		return -ENODEV;
+
+	parent = hub_controller->parent;
+	/*
+	 * attach_i2c_dev is optional: the core helper handles its absence.
+	 * Customer build: the parent bus-mode check is intentionally omitted.
+	 * The parent's fixed I3C timing must stay safe for every legacy
+	 * device behind the hub.
+	 */
+	if (!parent->ops->i2c_xfers)
+		return -EOPNOTSUPP;
+
+	if (parent->bus.mode < controller->bus.mode)
+		dev_warn_once(&controller->dev,
+			      "parent bus mode %d less strict than hub bus mode %d\n",
+			      parent->bus.mode, controller->bus.mode);
+
+	data = kzalloc(sizeof(*data), GFP_KERNEL);
+	if (!data)
+		return -ENOMEM;
+
+	INIT_LIST_HEAD(&data->parent_desc.common.node);
+	data->parent_desc.common.master = parent;
+	data->parent_desc.addr = dev->addr;
+	data->parent_desc.lvr = dev->lvr;
+
+	/*
+	 * The controller-only helper does not reserve the address, so claim
+	 * the parent address slot here under the same maintenance lock.
+	 */
+	i3c_bus_maintenance_lock(&parent->bus);
+	ret = -EBUSY;
+	if (i3c_bus_get_addr_slot_status(&parent->bus, dev->addr) == I3C_ADDR_SLOT_FREE)
+		ret = i3c_master_attach_i2c_dev_controller_locked(&data->parent_desc);
+	if (!ret)
+		i3c_bus_set_addr_slot_status(&parent->bus, dev->addr,
+					     I3C_ADDR_SLOT_I2C_DEV);
+	i3c_bus_maintenance_unlock(&parent->bus);
+
+	if (ret) {
+		kfree(data);
+		return ret;
+	}
+
+	i2c_dev_set_master_data(dev, data);
+
+	return 0;
 }
 
 static void i3c_hub_detach_i2c_dev(struct i2c_dev_desc *dev)
 {
+	struct i3c_hub_i2c_dev_data *data = i2c_dev_get_master_data(dev);
+	struct i3c_master_controller *parent;
+
+	if (!data)
+		return;
+
+	parent = i2c_dev_get_master(&data->parent_desc);
+
+	i3c_bus_maintenance_lock(&parent->bus);
+	i3c_master_detach_i2c_dev_controller_locked(&data->parent_desc);
+	i3c_bus_set_addr_slot_status(&parent->bus, dev->addr, I3C_ADDR_SLOT_FREE);
+	i3c_bus_maintenance_unlock(&parent->bus);
+
+	i2c_dev_set_master_data(dev, NULL);
+	kfree(data);
 }
 
 static int i3c_hub_i2c_xfers(struct i2c_dev_desc *dev,
 			     struct i2c_msg *xfers, int nxfers)
 {
-	return -EOPNOTSUPP;
+	struct i3c_master_controller *controller = i2c_dev_get_master(dev);
+	struct i3c_hub_controller *hub_controller = dev_get_drvdata(&controller->dev);
+	struct i3c_hub_i2c_dev_data *data = i2c_dev_get_master_data(dev);
+	struct i3c_master_controller *parent;
+	int ret;
+
+	if (!hub_controller || !hub_controller->hub || !data)
+		return -ENODEV;
+
+	parent = i2c_dev_get_master(&data->parent_desc);
+
+	/* Lock order: hub routing mutex before the parent bus lock (see do_daa). */
+	mutex_lock(&hub_controller->hub->lock);
+	i3c_hub_enable_port(controller);
+
+	i3c_bus_normaluse_lock(&parent->bus);
+	ret = i2c_dev_do_xfers_locked(&data->parent_desc, xfers, nxfers);
+	i3c_bus_normaluse_unlock(&parent->bus);
+
+	i3c_hub_disable_port(controller);
+	mutex_unlock(&hub_controller->hub->lock);
+
+	return ret;
 }
 
 static int i3c_hub_master_do_daa(struct i3c_master_controller *controller)

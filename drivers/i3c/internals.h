@@ -24,6 +24,11 @@ int i3c_master_reattach_i3c_dev_controller_locked(struct i3c_dev_desc *dev,
 						  u8 old_dyn_addr);
 void i3c_master_detach_i3c_dev_controller_locked(struct i3c_dev_desc *dev);
 
+int i3c_master_attach_i2c_dev_controller_locked(struct i2c_dev_desc *dev);
+void i3c_master_detach_i2c_dev_controller_locked(struct i2c_dev_desc *dev);
+int i2c_dev_do_xfers_locked(struct i2c_dev_desc *dev,
+			    struct i2c_msg *xfers, int nxfers);
+
 int i3c_dev_disable_ibi_controller_locked(struct i3c_dev_desc *dev);
 int i3c_dev_enable_ibi_controller_locked(struct i3c_dev_desc *dev);
 int i3c_dev_request_ibi_controller_locked(struct i3c_dev_desc *dev,

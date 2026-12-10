@@ -10,7 +10,7 @@
  * BAR layout (PCI Type-0 config space):
  *
  *   Offset 0x10  BAR0 - 512B   : control registers (pcitest wire-format compatible)
- *   Offset 0x14  BAR1 - 512B   : EDID (DRM sysfs or 1080p/4K fallback blob)
+ *   Offset 0x14  BAR1 - 1KB    : EDID (DRM sysfs or 1080p/4K fallback blob)
  *   Offset 0x18  BAR2 - 64MB   : VRAM framebuffer (ioremap_wc, DT "vram" node)
  *   Offset 0x1C  BAR3 - 32KB   : PCIe HID ring buffer (keyboard + mouse reports)
  *   Offset 0x20  BAR4 - 4MB    : DPU95 register space (ioremap at DPU95_ADDRESS_SPACE)
@@ -58,8 +58,11 @@
 
 /* EDID sysfs path and size */
 #define EDID_PATH	"/sys/class/drm/card0-HDMI-A-1/edid"
-#define EDID_SIZE	256
-
+#define REMOTE_EDID_PATH	"/etc/kvm/remote_edid"
+#define EDID_BASE_SIZE 128
+#define EDID_MAX_SIZE 1024
+#define EDID_SIZE 256   // for default edid
+#define EDID_EXT_BLOCK_ADD 126
 /* IRQ types */
 #define IRQ_TYPE_INTX			0
 #define IRQ_TYPE_MSI			1
@@ -80,6 +83,7 @@
 #define COMMAND_START_STREAM		BIT(10)
 #define COMMAND_STOP_STREAM		BIT(11)
 #define COMMAND_FRAME_READ		BIT(12)
+#define COMMAND_VGA_UNBIND		BIT(13)
 
 /* Status bits */
 #define STATUS_READ_SUCCESS		BIT(0)
@@ -99,6 +103,7 @@
 #define STATUS_HOTPLUG		BIT(14)
 #define STATUS_FB_READ_SUCCESS		BIT(15)
 #define STATUS_FB_READ_FAIL			BIT(16)
+#define STATUS_REMOTE_ONLY			BIT(17)
 
 #define FLAG_USE_DMA			BIT(0)
 #define TIMER_RESOLUTION		1
@@ -115,7 +120,7 @@ static phys_addr_t vram_phys;
 static size_t      vram_size;
 static uint64_t    vram_fb_offset;
 static uint64_t    vram_fb_addr;
-
+static uint64_t    vga_unbind;
 static struct workqueue_struct *kpciimx9vga_workqueue;
 
 static bool hotplug_detected;
@@ -281,7 +286,12 @@ struct pci_epf_imx9_vga_reg {
 	__le32 doorbell_offset;
 	__le32 doorbell_data;
 	__le32 hotplug_detect;
+	__le32 remote_only;
+	__le32 vga_unbind;
 } __packed;
+
+static void epf_imx9_vga_raise_irq(struct pci_epf_imx9_vga *epf_imx9_vga,
+			       struct pci_epf_imx9_vga_reg *reg);
 
 /* PCI configuration header: VGA class display device */
 static struct pci_epf_header imx9_vga_header = {
@@ -294,20 +304,20 @@ static struct pci_epf_header imx9_vga_header = {
 /*
  * BAR sizes:
  *   BAR0 = 512B   (control regs)
- *   BAR1 = 512B   (EDID)
+ *   BAR1 = 1KB    (EDID)
  *   BAR2 = 64MB   (VRAM - overridden by alloc_bar to DT size)
  *   BAR3 = 32KB   (PCIe HID ring buffer)
  *   BAR4 = 4MB    (DPU95 regs)
  *   BAR5 = 1MB    (reserved)
  */
-static size_t imx9_vga_bar_size[] = { 512, 512, 67108864, 32768, 4194304, 1048576 };
+static size_t imx9_vga_bar_size[] = { 512, 1024, 67108864, 32768, 4194304, 1048576 };
 
 /* ------------------------------------------------------------------ */
-/* Default 1080P EDID                                                  */
+/* Default 1080p EDID (NXP vendor, name/serial: Remote1080p)           */
 /* ------------------------------------------------------------------ */
 static const unsigned char default_edid_1080p[256] = {
 	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
-	0x1e, 0x6d, 0x55, 0x5b, 0xd5, 0x56, 0x07, 0x00,
+	0x3b, 0x10, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x01, 0x21, 0x01, 0x03, 0x80, 0x30, 0x1b, 0x78,
 	0xea, 0x31, 0x35, 0xa5, 0x55, 0x4e, 0xa1, 0x26,
 	0x0c, 0x50, 0x54, 0xa5, 0x4b, 0x00, 0x71, 0x4f,
@@ -317,11 +327,11 @@ static const unsigned char default_edid_1080p[256] = {
 	0x45, 0x00, 0xe0, 0x0e, 0x11, 0x00, 0x00, 0x1e,
 	0x00, 0x00, 0x00, 0xfd, 0x00, 0x38, 0x4b, 0x1e,
 	0x55, 0x12, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20,
-	0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x4c,
-	0x47, 0x20, 0x46, 0x55, 0x4c, 0x4c, 0x20, 0x48,
-	0x44, 0x0a, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff,
-	0x00, 0x33, 0x30, 0x31, 0x4e, 0x54, 0x5a, 0x4e,
-	0x45, 0x34, 0x39, 0x38, 0x31, 0x0a, 0x01, 0xb3,
+	0x20, 0x20, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x52,
+	0x65, 0x6d, 0x6f, 0x74, 0x65, 0x31, 0x30, 0x38,
+	0x30, 0x70, 0x0a, 0x20, 0x00, 0x00, 0x00, 0xff,
+	0x00, 0x52, 0x65, 0x6d, 0x6f, 0x74, 0x65, 0x31,
+	0x30, 0x38, 0x30, 0x70, 0x0a, 0x20, 0x01, 0x15,
 	0x02, 0x03, 0x1b, 0xf1, 0x48, 0x90, 0x04, 0x03,
 	0x01, 0x12, 0x1f, 0x10, 0x13, 0x23, 0x09, 0x07,
 	0x07, 0x83, 0x01, 0x00, 0x00, 0x65, 0x03, 0x0c,
@@ -336,15 +346,16 @@ static const unsigned char default_edid_1080p[256] = {
 	0x10, 0x10, 0x3e, 0x96, 0x00, 0xe0, 0x0e, 0x11,
 	0x00, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x4b
 };
 
 /* ------------------------------------------------------------------ */
-/* Default 4K EDID                                                     */
+/* Default 4K EDID    (NXP vendor, name/serial: Remote4K)              */
 /* ------------------------------------------------------------------ */
 static const unsigned char default_edid_4k[256] = {
 	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00,
-	0x09, 0xd1, 0x49, 0x79, 0x45, 0x54, 0x00, 0x00,
+	0x3b, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
 	0x03, 0x20, 0x01, 0x03, 0x80, 0x3e, 0x22, 0x78,
 	0x2e, 0x08, 0xa5, 0xa2, 0x57, 0x4f, 0xa2, 0x28,
 	0x0f, 0x50, 0x54, 0xa5, 0x6b, 0x80, 0xd1, 0xc0,
@@ -352,13 +363,13 @@ static const unsigned char default_edid_4k[256] = {
 	0xb3, 0x00, 0xa9, 0x40, 0x01, 0x01, 0x51, 0xd0,
 	0x00, 0xa0, 0xf0, 0x70, 0x3e, 0x80, 0x30, 0x20,
 	0x35, 0x00, 0x6d, 0x55, 0x21, 0x00, 0x00, 0x1a,
-	0x00, 0x00, 0x00, 0xff, 0x00, 0x32, 0x31, 0x4e,
-	0x30, 0x37, 0x35, 0x38, 0x36, 0x53, 0x4c, 0x30,
-	0x0a, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18,
+	0x00, 0x00, 0x00, 0xff, 0x00, 0x52, 0x65, 0x6d,
+	0x6f, 0x74, 0x65, 0x34, 0x4b, 0x0a, 0x20, 0x20,
+	0x20, 0x20, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x18,
 	0x4c, 0x1e, 0x87, 0x3c, 0x00, 0x0a, 0x20, 0x20,
 	0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc,
-	0x00, 0x42, 0x65, 0x6e, 0x51, 0x20, 0x45, 0x4c,
-	0x32, 0x38, 0x37, 0x30, 0x55, 0x0a, 0x01, 0x63,
+	0x00, 0x52, 0x65, 0x6d, 0x6f, 0x74, 0x65, 0x34,
+	0x4b, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x01, 0x5c,
 	0x02, 0x03, 0x4e, 0xf1, 0x56, 0x61, 0x60, 0x5d,
 	0x5e, 0x5f, 0x10, 0x05, 0x04, 0x03, 0x02, 0x07,
 	0x06, 0x0f, 0x1f, 0x20, 0x21, 0x22, 0x14, 0x13,
@@ -735,23 +746,67 @@ static bool epf_imx9_vga_free_bar(struct pci_epf *epf, enum pci_barno bar,
 /* EDID helpers                                                         */
 /* ------------------------------------------------------------------ */
 
-static int epf_imx9_vga_read_edid_sysfs(u8 *buf)
+static int epf_imx9_vga_read_edid_sysfs(const char* path, u8 **edid_buf, size_t *edid_size)
 {
 	struct file *filp;
-	loff_t pos = 0;
-	ssize_t ret;
+    loff_t pos = 0;
+    ssize_t ret;
+    u8 hdr[EDID_BASE_SIZE];
+    u8 *buf;
+	size_t size;
+	u8 ext_count;
 
-	filp = filp_open(EDID_PATH, O_RDONLY, 0);
-	if (IS_ERR(filp))
-		return PTR_ERR(filp);
+    filp = filp_open(path, O_RDONLY, 0);
+    if (IS_ERR(filp))
+        return PTR_ERR(filp);
 
-	ret = kernel_read(filp, buf, EDID_SIZE, &pos);
-	filp_close(filp, NULL);
+    /* Read first EDID block */
+    ret = kernel_read(filp, hdr, EDID_BASE_SIZE, &pos);
+    if (ret != EDID_BASE_SIZE) {
+        filp_close(filp, NULL);
+        return -EIO;
+    }
 
-	if (ret != EDID_SIZE)
+	/* Basic header validation (00 FF FF FF FF FF FF 00) */
+	if (hdr[0] != 0x00 || hdr[1] != 0xFF ||
+		hdr[2] != 0xFF || hdr[3] != 0xFF ||
+		hdr[4] != 0xFF || hdr[5] != 0xFF ||
+		hdr[6] != 0xFF || hdr[7] != 0x00) {
+		pr_err("pci-epf-imx9-vga: Invalid EDID header\n");
+		filp_close(filp, NULL);
 		return -EINVAL;
+	}
 
-	return 0;
+    /* Byte 126 contains extension block count */
+    ext_count = hdr[EDID_EXT_BLOCK_ADD];
+    size = EDID_BASE_SIZE * (1 + ext_count);
+
+    if (size > EDID_MAX_SIZE) {
+        filp_close(filp, NULL);
+        return -EINVAL;
+    }
+
+    buf = kmalloc(size, GFP_KERNEL);
+    if (!buf) {
+        filp_close(filp, NULL);
+        return -ENOMEM;
+    }
+
+    /* Read complete EDID */
+    pos = 0;
+    ret = kernel_read(filp, buf, size, &pos);
+
+    filp_close(filp, NULL);
+
+    if (ret != size) {
+        kfree(buf);
+        return -EIO;
+    }
+
+    *edid_buf = buf;
+    *edid_size = size;
+
+    return 0;
 }
 
 static int epf_imx9_vga_read_kvm_config(struct kvm_config *cfg)
@@ -860,7 +915,7 @@ static struct edid_resolution epf_imx9_vga_get_max_resolution(const u8 *edid, si
 	struct edid_resolution max = { 0, 0 };
 	int i, ext;
 
-	if (!edid || len < 128)
+	if (!edid || len < EDID_BASE_SIZE)
 		return max;
 
 	for (i = 54; i <= 108; i += 18)
@@ -871,27 +926,27 @@ static struct edid_resolution epf_imx9_vga_get_max_resolution(const u8 *edid, si
 	 * actually fit in the buffer. edid[126] is device-provided and must
 	 * not be trusted blindly (REV-007).
 	 */
-	ext = min_t(int, edid[126], (int)(len / 128) - 1);
+	ext = min_t(int, edid[EDID_EXT_BLOCK_ADD], (int)(len / EDID_BASE_SIZE) - 1);
 
 	for (i = 0; i < ext; i++) {
 		const u8 *blk;
 		int dtd_start;
 		int off;
 
-		if (128 * (i + 2) > len)
+		if (EDID_BASE_SIZE * (i + 2) > len)
 			break;
 
-		blk = edid + 128 * (i + 1);
+		blk = edid + EDID_BASE_SIZE * (i + 1);
 
 		if (blk[0] != 0x02)
 			continue;
 
 		dtd_start = blk[2];
 
-		if (dtd_start < 4 || dtd_start >= 128)
+		if (dtd_start < 4 || dtd_start >= EDID_BASE_SIZE)
 			continue;
 
-		for (off = dtd_start; off + 18 <= 128; off += 18)
+		for (off = dtd_start; off + 18 <= EDID_BASE_SIZE; off += 18)
 			epf_imx9_vga_parse_dtd(&blk[off], &max);
 	}
 
@@ -902,15 +957,31 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 {
 	u8 *bar1;
 	int ret;
-	u8 edid[EDID_SIZE];
-	struct edid_resolution res;
+	u8 *edid = NULL;
+	size_t edid_size = 0;
+	size_t bar1_size;
+	struct edid_resolution res = {0};
+	struct pci_epf_imx9_vga_reg *reg;
+	enum pci_barno ctrl_bar;
 
 	if (!epf_imx9_vga->reg[BAR_1]) {
 		pr_err("pci-epf-imx9-vga: BAR1 not mapped\n");
 		return;
 	}
 
-	bar1 = (u8 *)epf_imx9_vga->reg[BAR_1];
+	ctrl_bar = epf_imx9_vga->ctrl_reg_bar;
+	reg = epf_imx9_vga->reg[ctrl_bar];
+
+    bar1 = (u8 *)epf_imx9_vga->reg[BAR_1];
+    bar1_size = epf_imx9_vga->epf->bar[BAR_1].size;
+
+    if (bar1_size < EDID_SIZE) {
+        pr_err("pci-epf-imx9-vga: BAR1 too small (%zu bytes, need at least %u)\n",
+               bar1_size, EDID_SIZE);
+        return;
+    }
+
+	memset(bar1, 0, bar1_size);
 
 	pr_info("========== Select EDID ==========\n");
 	pr_info("Configured Resolution : %s\n",
@@ -926,21 +997,42 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 	else
 		pr_info("Detected DT          : Unknown\n");
 
-	ret = epf_imx9_vga_read_edid_sysfs(edid);
+	ret = epf_imx9_vga_read_edid_sysfs(EDID_PATH, &edid, &edid_size);
 	if (ret) {
 		pr_warn("pci-epf-imx9-vga: Display EDID not found\n");
-		pr_info("pci-epf-imx9-vga: Using fallback %s EDID\n",
-			cfg->display == DISPLAY_4K ? "4K" : "1080p");
+		ret = epf_imx9_vga_read_edid_sysfs(REMOTE_EDID_PATH, &edid, &edid_size);
+		if (ret) {
+			pr_warn("pci-epf-imx9-vga: Remote Display EDID not found\n");
+			pr_info("pci-epf-imx9-vga: Using fallback %s EDID\n",
+				cfg->display == DISPLAY_4K ? "4K" : "1080p");
 
-		if (cfg->display == DISPLAY_4K)
-			memcpy(edid, default_edid_4k, EDID_SIZE);
-		else
-			memcpy(edid, default_edid_1080p, EDID_SIZE);
-
+			if (cfg->display == DISPLAY_4K){
+				WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
+				memcpy(bar1, default_edid_4k, EDID_SIZE);
+				epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+			} else {
+				memcpy(bar1, default_edid_1080p, EDID_SIZE);
+				WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
+				epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+			}
+			goto done;
+		}
+		pr_info("pci-epf-imx9-vga: Remote Display EDID found\n");
+		memcpy(bar1, edid, edid_size);
+		WRITE_ONCE(reg->remote_only, cpu_to_le32(1));
 		goto done;
 	}
+	pr_info("pci-epf-imx9-vga: local Display EDID found\n");
 
-	res = epf_imx9_vga_get_max_resolution(edid, EDID_SIZE);
+    if (edid_size > bar1_size) {
+        pr_warn("pci-epf-imx9-vga: EDID size (%zu) exceeds BAR1 size (%zu), truncating\n",
+                edid_size, bar1_size);
+        edid_size = bar1_size;
+    }
+	
+	memcpy(bar1, edid, edid_size);
+
+	res = epf_imx9_vga_get_max_resolution(edid, edid_size);
 
 	pr_info("Monitor Max Resolution : %ux%u\n",
 		res.width, res.height);
@@ -953,7 +1045,8 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 
 		if (res.width > 1920 || res.height > 1080) {
 			pr_info("Monitor supports higher resolution, advertising 1080p EDID\n");
-			memcpy(edid, default_edid_1080p, EDID_SIZE);
+			memset(bar1, 0, bar1_size);
+			memcpy(bar1, default_edid_1080p, EDID_SIZE);
 		} else {
 			pr_info("Using monitor EDID\n");
 		}
@@ -962,17 +1055,19 @@ static void epf_imx9_vga_copy_edid_to_bar1(struct pci_epf_imx9_vga *epf_imx9_vga
 
 		if (!epf_imx9_vga_is_lt9611uxc()) {
 			pr_warn("LT9611UXC DT not detected, using 1080p EDID\n");
-			memcpy(edid, default_edid_1080p, EDID_SIZE);
+			memset(bar1, 0, bar1_size);
+			memcpy(bar1, default_edid_1080p, EDID_SIZE);
 		} else if (res.width >= 3840 && res.height >= 2160) {
 			pr_info("Monitor supports 4K, using monitor EDID\n");
 		} else {
 			pr_warn("Monitor does not support 4K, using 1080p EDID\n");
-			memcpy(edid, default_edid_1080p, EDID_SIZE);
+			memset(bar1, 0, bar1_size);
+			memcpy(bar1, default_edid_1080p, EDID_SIZE);
 		}
 	}
 
 done:
-	memcpy(bar1, edid, EDID_SIZE);
+	kfree(edid);     /* safe even if edid == NULL */
 	pr_info("pci-epf-imx9-vga: EDID copied to BAR1\n");
 }
 
@@ -1083,7 +1178,7 @@ static void epf_imx9_vga_print_rate(struct pci_epf_imx9_vga *epf_imx9_vga,
 	if (ns)
 		rate = div64_u64(size * NSEC_PER_SEC, ns * 1000);
 
-	dev_info(&epf_imx9_vga->epf->dev,
+	dev_dbg(&epf_imx9_vga->epf->dev,
 		 "%s => Size: %llu B, DMA: %s, Time: %llu.%09u s, Rate: %llu KB/s\n",
 		 op, size, dma ? "YES" : "NO",
 		 (u64)ts.tv_sec, (u32)ts.tv_nsec, rate);
@@ -1205,7 +1300,9 @@ static void epf_imx9_vga_raise_irq(struct pci_epf_imx9_vga *epf_imx9_vga,
 	int count;
 
 	if (reg->hotplug_detect)
-		status |= STATUS_HOTPLUG;
+		status |= STATUS_HOTPLUG | STATUS_IRQ_RAISED;
+	else if(reg->remote_only)
+		status |= STATUS_REMOTE_ONLY | STATUS_IRQ_RAISED;
 	else
 		status |= STATUS_IRQ_RAISED;
 
@@ -1272,6 +1369,11 @@ static void epf_imx9_vga_cmd_handler(struct work_struct *work)
 	case COMMAND_FRAME_READ:
 		epf_imx9_vga_frame_read(epf_imx9_vga, reg);
 		epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+		break;
+	case COMMAND_VGA_UNBIND:
+		vga_unbind = reg->vga_unbind;
+		epf_imx9_vga_raise_irq(epf_imx9_vga, reg);
+		dev_info(dev, "pci-epf-imx9-vga: bind status : %d  (%s) \n",vga_unbind, vga_unbind ? "unbind": "bind");
 		break;
 	case COMMAND_CHANGE_RESOLUTION:
 	{
@@ -1869,6 +1971,11 @@ static int param_set_hotplug_detected(const char *val,
 	bool connected;
 	char buf[64];
 
+	if(vga_unbind)
+	{
+		pr_warn("pci-epf-imx9-vga: RC is unbind\n");
+		return 0;
+	}
 	/* Strip trailing whitespace/newline from sysfs write */
 	strscpy(buf, val, sizeof(buf));
 	strim(buf);
@@ -1913,7 +2020,7 @@ static int param_set_hotplug_detected(const char *val,
 	} else {
 		pr_info("pci-epf-imx9-vga: HDMI hotplug: disconnected\n");
 		/* Signal disconnected to RC via BAR0 hotplug_detect field */
-		WRITE_ONCE(reg->hotplug_detect, cpu_to_le32(0));
+		WRITE_ONCE(reg->hotplug_detect, cpu_to_le32(2));
 	}
 
 	pr_info("pci-epf-imx9-vga: hotplug_detect=%u, raising IRQ\n",

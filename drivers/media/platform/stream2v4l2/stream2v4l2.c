@@ -57,6 +57,8 @@ static int pitch;				/* bytes per row; 0 = use width*BPP */
 static DEFINE_SPINLOCK(res_lock);
 static bool res_changed;
 
+static bool is_hotplug             = true;
+static bool res_change_in_progress = false;
 /**
  * struct stream2v4l2 - per-device driver state
  * @v4l2_dev:    V4L2 device
@@ -420,6 +422,8 @@ static int stream2v4l2_start_streaming(struct vb2_queue *vq,
 {
 	struct stream2v4l2 *dev = vb2_get_drv_priv(vq);
 	int ret = 0;
+	char *envp[3];
+	char res_str[32];
 
 	if (current_soc == SOC_IMX95) {
 		u32 w = READ_ONCE(width);
@@ -437,12 +441,30 @@ static int stream2v4l2_start_streaming(struct vb2_queue *vq,
 	res_changed = false;
 	spin_unlock_irq(&res_lock);
 
+	if (READ_ONCE(res_change_in_progress)) {
+		dev_info(dev->v4l2_dev.dev,
+			 "stream2v4l2: start streaming (resolution change, no hotplug)\n");
+		spin_lock_irq(&res_lock);
+		WRITE_ONCE(res_change_in_progress, false);
+		WRITE_ONCE(is_hotplug, true);
+		spin_unlock_irq(&res_lock);
+	} else {
+		dev_info(dev->v4l2_dev.dev, "stream2v4l2: start streaming\n");
+		snprintf(res_str, sizeof(res_str), "STREAMING=%d", 1);
+		envp[0] = "EVENT=REMOTE_STATUS";
+		envp[1] = res_str;
+		envp[2] = NULL;
+		kobject_uevent_env(&dev->v4l2_dev.dev->kobj, KOBJ_ONLINE, envp);
+	}
+
 	return 0;
 }
 
 static void stream2v4l2_stop_streaming(struct vb2_queue *vq)
 {
 	struct stream2v4l2 *dev = vb2_get_drv_priv(vq);
+	char *envp[3];
+	char res_str[32];
 
 	if (current_soc == SOC_IMX94 && dev->stream_buf) {
 		memunmap(dev->stream_buf);
@@ -454,6 +476,18 @@ static void stream2v4l2_stop_streaming(struct vb2_queue *vq)
 		imx95_jpeg_free(dev);
 
 	WRITE_ONCE(dev->streaming, false);
+
+	if (READ_ONCE(res_change_in_progress)) {
+		dev_info(dev->v4l2_dev.dev,
+			 "stream2v4l2: stop streaming (resolution change, no hotplug)\n");
+	} else {
+		dev_info(dev->v4l2_dev.dev, "stream2v4l2: stop streaming\n");
+		snprintf(res_str, sizeof(res_str), "STREAMING=%d", 0);
+		envp[0] = "EVENT=REMOTE_STATUS";
+		envp[1] = res_str;
+		envp[2] = NULL;
+		kobject_uevent_env(&dev->v4l2_dev.dev->kobj, KOBJ_OFFLINE, envp);
+	}
 }
 
 static int stream2v4l2_buf_prepare(struct vb2_buffer *vb)
@@ -882,6 +916,7 @@ static int param_set_resolution(const char *val, const struct kernel_param *kp)
 		WRITE_ONCE(height, h);
 		WRITE_ONCE(pitch, new_pitch);
 		WRITE_ONCE(res_changed, true);
+		WRITE_ONCE(res_change_in_progress, true);
 	}
 	spin_unlock_irqrestore(&res_lock, flags);
 

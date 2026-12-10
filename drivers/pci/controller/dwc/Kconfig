@@ -121,6 +121,17 @@ config PCI_IMX6_EP
 	  on DesignWare hardware and therefore the driver re-uses the
 	  DesignWare core functions to implement the driver.
 
+config PCI_IMX6_EP_DISABLE_L1_D3COLD
+	bool "Freescale i.MX95 EP disable ASPM L1 / L1SS / D3cold-PME advertisement(endpoint mode)"
+	depends on PCI_IMX6_EP
+	default y
+	help
+	  On i.MX95 in endpoint mode, mask the ASPM L1, L1 PM Substates and
+	  D3cold PME advertisement in the endpoint's config space to work
+	  around the PCIe link getting stuck in L1 when connect with x86 machine.
+	  Disable this if your use case needs these low-power capabilities advertised to the
+	  root complex.
+
 config PCI_LAYERSCAPE
 	bool "Freescale Layerscape PCIe controller (host mode)"
 	depends on OF && (ARM || ARCH_LAYERSCAPE || COMPILE_TEST)

@@ -35,7 +35,8 @@
 		compatible = "ite,it6251";
 		reg = <0x4c>, <0x4d>;
 		reg-names = "bridge", "lvds";
-		power-supply = <&vcc_scm_aux_3v3>;
+//		power-supply = <&vcc_scm_aux_3v3>;
+    data-mapping = "jeida-24";
 		ite,color-depth = <8>;
 		ite,dp-lanes = <4>;
 
@@ -48,7 +49,6 @@
 
 				it6251_in_0: endpoint {
 					remote-endpoint = <&lvds0_out>;
-					data-mapping = "jeida-24";
 				};
 			};
 

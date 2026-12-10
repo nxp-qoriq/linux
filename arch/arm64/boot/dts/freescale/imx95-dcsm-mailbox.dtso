@@ -33,10 +33,17 @@
  * no real FPGA or FlexSPI wiring is required for initial bring-up.
  * Set CONFIG_IMX9_QSPI_MB_MOCK=n for real FPGA bring-up.
  *
- * Virtual I2C buses (mock sensor topology):
- *   fpga_i2c0 (bus 0) -> tmp75@48, @49, @4a, @4b, @4c  (5x TMP75 temperature)
- *   fpga_i2c1 (bus 1) -> ina226@40   (INA226 power monitor)
- *   fpga_i2c2 (bus 2) -> max31790@2c (MAX31790 fan controller)
+ * Virtual I2C buses - DEMO subset (LATU_MailBox_Sensors_1.xlsx, I2C_4 only):
+ *   I2C_4 (A45,A46) -> PCA9848@0x71
+ *     ch0 -> TCA9545A@0x70: ch0 -> MAX31790@0x2f (bus 20), ch1 -> MAX31790@0x2f (bus 21)
+ *     ch1 -> 6 x TMP75AID  0x48 0x49 0x4a 0x4b 0x4c 0x4d           (bus 22)
+ *     ch2 -> 4 x ADC121C021 0x50 0x51 0x52 0x56                     (bus 23)
+ *   12 I2C devices + 3 mock I3C = 15 sensors (FW limit: < 60).
+ *   Bus ids start at 20, +1 per bus node. nxp,root-channel = sheet Root-channel - 1.
+ *   At most 3 nxp,regN entries per device for now; rest to be added per sheet later.
+ *   Entries marked VERIFY need confirmation with NXP / datasheet.
+ *   Alert thresholds (nxp,regN-min/max-threshold) are full-range PLACEHOLDERS so no
+ *   alert fires (min=max=0 caused continuous alerts); replace with real limits.
  *
  * Virtual I3C buses (mock sensor topology):
  *   fpga_i3c0 (bus 3) -> p3t1755@08  (NXP I3C temperature sensor)
@@ -77,30 +84,12 @@
 	 * iMX95 SoC has lpi2c1..8 = i2c0..7; i3c embedded = i2c11..13.
 	 * Use i2c20 onwards - well clear of all SoC and I3C adapters.
 	 *
-	 * i2c20..22: I2C_3 flat channels (tmp75x5, ina226, max31790)
-	 * i2c23..34: I2C_4 channels (PCA9848@0x71 mux tree)
-	 * i2c35..39: I2C_5 channels (TCA9545A@0x72 mux tree)
+	 * i2c20..i2c23 : I2C_4 demo buses (see list above)
 	 */
 	i2c20 = &fpga_i2c20;
 	i2c21 = &fpga_i2c21;
 	i2c22 = &fpga_i2c22;
 	i2c23 = &fpga_i2c23;
-	i2c24 = &fpga_i2c24;
-	i2c25 = &fpga_i2c25;
-	i2c26 = &fpga_i2c26;
-	i2c27 = &fpga_i2c27;
-	i2c28 = &fpga_i2c28;
-	i2c29 = &fpga_i2c29;
-	i2c30 = &fpga_i2c30;
-	i2c31 = &fpga_i2c31;
-	i2c32 = &fpga_i2c32;
-	i2c33 = &fpga_i2c33;
-	i2c34 = &fpga_i2c34;
-	i2c35 = &fpga_i2c35;
-	i2c36 = &fpga_i2c36;
-	i2c37 = &fpga_i2c37;
-	i2c38 = &fpga_i2c38;
-	i2c39 = &fpga_i2c39;
 };
 
 &scmi_iomuxc {
@@ -185,11 +174,62 @@
 		//	>;
 		//};
 
-		/* -- Virtual I2C bus 0 - Thermal domain ------------------ */
+		/* ===================================================================
+		 * HPM demo sensors - I2C_4 of LATU_MailBox_Sensors_1.xlsx
+		 * Virtual I2C bus ids (reg / nxp,i2c-bus-nr) start at 20, sheet order.
+		 * FIXME markers = compatible strings / topology still to be confirmed.
+		 * =================================================================== */
+
+		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x70[ch0]: MAX31790@0x2f */
 		fpga_i2c20: i2c@20 {
 			compatible = "nxp,fpga-i2c";
 			reg = <20>;
 			nxp,i2c-bus-nr = <20>;
+			nxp,root-channel = <4>;       /* sheet Root-channel 1 (I2C_4), re-indexed from 0 */
+			mux = <0x71>, <0x73>;
+			mux-channels = <0>, <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			fanctrl0: fan-controller@2f {
+				compatible = "maxim,max31790";
+				reg = <0x2f>;
+				nxp,reg1-address = <0x18>;	/* TACH1 count */
+				nxp,reg1-data-size = <2>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet: 1 register - VERIFY which tach/PWM reg */
+			};
+		};
+		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x70[ch1]: MAX31790@0x2f */
+		fpga_i2c21: i2c@21 {
+			compatible = "nxp,fpga-i2c";
+			reg = <21>;
+			nxp,i2c-bus-nr = <21>;
+			nxp,root-channel = <4>;       /* sheet Root-channel 1 (I2C_4), re-indexed from 0 */
+			mux = <0x71>, <0x73>;
+			mux-channels = <0>, <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			fanctrl1: fan-controller@2f {
+				compatible = "maxim,max31790";
+				reg = <0x2f>;
+				nxp,reg1-address = <0x18>;	/* TACH1 count */
+				nxp,reg1-data-size = <2>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet: 1 register - VERIFY which tach/PWM reg */
+			};
+		};
+		/* I2C_4: PCA9848@0x71[ch1]: TMP75AID x6 */
+		fpga_i2c22: i2c@22 {
+			compatible = "nxp,fpga-i2c";
+			reg = <22>;
+			nxp,i2c-bus-nr = <22>;
+			nxp,root-channel = <4>;       /* sheet Root-channel 1 (I2C_4), re-indexed from 0 */
+			mux = <0x71>;
+			mux-channels = <1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 
@@ -198,631 +238,153 @@
 				reg = <0x48>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
 			};
-
 			tmp75_1: temperature-sensor@49 {
 				compatible = "ti,tmp75";
 				reg = <0x49>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
 			};
-
 			tmp75_2: temperature-sensor@4a {
 				compatible = "ti,tmp75";
 				reg = <0x4a>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
 			};
-
 			tmp75_3: temperature-sensor@4b {
 				compatible = "ti,tmp75";
 				reg = <0x4b>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
 			};
-
 			tmp75_4: temperature-sensor@4c {
 				compatible = "ti,tmp75";
 				reg = <0x4c>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
+				/* 0x4C: sheet registers NA, kept per HPM diagram */
 			};
-
 			tmp75_5: temperature-sensor@4d {
 				compatible = "ti,tmp75";
 				reg = <0x4d>;
 				nxp,reg1-address = <0x00>;	/* temp1_input */
 				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
+				nxp,reg1-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x02>;	/* temp1_max_hyst (T_HYST) - reg3 dropped: 0x03 overlaps 0x02+size 2 */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
-			};
-
-			tmp75_6: temperature-sensor@4e {
-				compatible = "ti,tmp75";
-				reg = <0x4e>;
-				nxp,reg1-address = <0x00>;	/* temp1_input */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
-			};
-
-			tmp75_7: temperature-sensor@4f {
-				compatible = "ti,tmp75";
-				reg = <0x4f>;
-				nxp,reg1-address = <0x00>;	/* temp1_input */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;	/* temp1_max (T_OS) */
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* temp1_max_hyst (T_HYST) */
-				nxp,reg3-data-size = <2>;
+				nxp,reg2-min-threshold = <0xffff8000>;	/* -32768 */
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
 			};
 		};
-
-		/* -- Virtual I2C bus 1 - Power domain -------------------- */
-		fpga_i2c21: i2c@21 {
-			compatible = "nxp,fpga-i2c";
-			reg = <21>;
-			nxp,i2c-bus-nr = <21>;
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			ina226_0: power-monitor@40 {
-				compatible = "ti,ina226";
-				reg = <0x40>;
-				shunt-resistor = <10000>;	/* 10 mOhm */
-				nxp,reg1-address = <0x02>;	/* bus voltage   */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x01>;	/* shunt voltage */
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;	/* power register */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* -- Virtual I2C bus 2 - Fan/Control domain -------------- */
-		fpga_i2c22: i2c@22 {
-			compatible = "nxp,fpga-i2c";
-			reg = <22>;
-			nxp,i2c-bus-nr = <22>;
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			max31790_0: fan-controller@2c {
-				compatible = "maxim,max31790";
-				reg = <0x2c>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/*
-		 * -- Virtual I2C bus 4 - Muxed sensors (PCA9848@0x71 + TCA9545A@0x70 + TCA9545A@0x72) --
-		 *
-		 * Mux tree flattened: each node = one leaf channel, sensors as children.
-		 * reg          - unique channel ID (= bus_id)
-		 * mux[]        - I2C addresses of mux chips, outer -> inner
-		 * mux-channels[] - channel index to select at each mux level
-		 *
-		 * PCA9848@0x71 ch0 -> TCA9545A@0x70:
-		 *   ch0: MAX31790@0x2f
-		 *   ch1: MAX31790@0x2f
-		 * PCA9848@0x71 ch0 -> TCA9545A@0x72:
-		 *   ch0: MAX31790@0x2f, MAX31790@0x20
-		 *   ch1: MAX31790@0x2f, MAX31790@0x20
-		 *   ch2: 24LC256@0x52 FRU Board 1
-		 *   ch3: 24LC256@0x52 FRU Board 2
-		 * PCA9848@0x71 ch1: TMP75AID x6
-		 * PCA9848@0x71 ch2: ADC121C x4
-		 * PCA9848@0x71 ch4: LT7182S x5
-		 * PCA9848@0x71 ch5: LT7182S x2
-		 * PCA9848@0x71 ch6: LT7182S x2
-		 * PCA9848@0x71 ch7: LT7182S x2
-		 */
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x70[ch0]: MAX31790@0x2f */
+		/* I2C_4: PCA9848@0x71[ch2]: ADC121C x4 */
 		fpga_i2c23: i2c@23 {
 			compatible = "nxp,fpga-i2c";
 			reg = <23>;
 			nxp,i2c-bus-nr = <23>;
-			mux = <0x71>, <0x70>;        /* PCA9848@0x71 -> TCA9545A@0x70 */
-			mux-channels = <0>, <0>;     /* ch0 -> ch0 */
+			nxp,root-channel = <4>;       /* sheet Root-channel 1 (I2C_4), re-indexed from 0 */
+			mux = <0x71>;
+			mux-channels = <2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 
-			fanctrl0: fan-controller@2f {
-				compatible = "maxim,max31790";
-				reg = <0x2f>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x70[ch1]: MAX31790@0x2f */
-		fpga_i2c24: i2c@24 {
-			compatible = "nxp,fpga-i2c";
-			reg = <24>;
-			nxp,i2c-bus-nr = <24>;
-			mux = <0x71>, <0x70>;        /* PCA9848@0x71 -> TCA9545A@0x70 */
-			mux-channels = <0>, <1>;     /* ch0 -> ch1 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			fanctrl1: fan-controller@2f {
-				compatible = "maxim,max31790";
-				reg = <0x2f>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x72[ch2]: 24LC256@0x52 (FAN Board 1 FRU) */
-		fpga_i2c25: i2c@25 {
-			compatible = "nxp,fpga-i2c";
-			reg = <25>;
-			nxp,i2c-bus-nr = <25>;
-			mux = <0x71>, <0x72>;        /* PCA9848@0x71 -> TCA9545A@0x72 */
-			mux-channels = <0>, <2>;     /* ch0 -> ch2 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			fan1_fru: eeprom@52 {
-				compatible = "atmel,24c256";
-				reg = <0x52>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x72[ch0]: MAX31790@0x2f, MAX31790@0x20 */
-		fpga_i2c26: i2c@26 {
-			compatible = "nxp,fpga-i2c";
-			reg = <26>;
-			nxp,i2c-bus-nr = <26>;
-			mux = <0x71>, <0x72>;        /* PCA9848@0x71 -> TCA9545A@0x72 */
-			mux-channels = <0>, <0>;     /* ch0 -> ch0 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			fanctrl2: fan-controller@2f {
-				compatible = "maxim,max31790";
-				reg = <0x2f>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-
-			fanctrl3: fan-controller@20 {
-				compatible = "maxim,max31790";
-				reg = <0x20>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x72[ch1]: MAX31790@0x2f, MAX31790@0x20 */
-		fpga_i2c27: i2c@27 {
-			compatible = "nxp,fpga-i2c";
-			reg = <27>;
-			nxp,i2c-bus-nr = <27>;
-			mux = <0x71>, <0x72>;        /* PCA9848@0x71 -> TCA9545A@0x72 */
-			mux-channels = <0>, <1>;     /* ch0 -> ch1 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			fanctrl4: fan-controller@2f {
-				compatible = "maxim,max31790";
-				reg = <0x2f>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-
-			fanctrl5: fan-controller@20 {
-				compatible = "maxim,max31790";
-				reg = <0x20>;
-				nxp,reg1-address = <0x18>;	/* TACH_COUNT(0): fan1 tach */
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x08>;	/* FAN_DYNAMICS(0): SR bits */
-				nxp,reg2-data-size = <1>;
-				/* TODO: reg3 address pending max31790 datasheet confirmation (TACH_COUNT fan2) */
-				nxp,reg3-address = <0x20>;	/* TACH_COUNT(1): fan2 tach */
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch0] -> TCA9545A@0x72[ch3]: 24LC256@0x52 (FAN Board 2 FRU) */
-		fpga_i2c28: i2c@28 {
-			compatible = "nxp,fpga-i2c";
-			reg = <28>;
-			nxp,i2c-bus-nr = <28>;
-			mux = <0x71>, <0x72>;        /* PCA9848@0x71 -> TCA9545A@0x72 */
-			mux-channels = <0>, <3>;     /* ch0 -> ch3 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			fan2_fru: eeprom@52 {
-				compatible = "atmel,24c256";
-				reg = <0x52>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch1]: TMP75AID x6 */
-		fpga_i2c29: i2c@29 {
-			compatible = "nxp,fpga-i2c";
-			reg = <29>;
-			nxp,i2c-bus-nr = <29>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <1>;          /* ch1 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			temp0: temperature-sensor@48 {
-				compatible = "ti,tmp75";
-				reg = <0x48>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp1: temperature-sensor@49 {
-				compatible = "ti,tmp75";
-				reg = <0x49>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp2: temperature-sensor@4a {
-				compatible = "ti,tmp75";
-				reg = <0x4a>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp3: temperature-sensor@4b {
-				compatible = "ti,tmp75";
-				reg = <0x4b>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp4: temperature-sensor@4c {
-				compatible = "ti,tmp75";
-				reg = <0x4c>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp5: temperature-sensor@4d {
-				compatible = "ti,tmp75";
-				reg = <0x4d>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-		};
-
-		/* I2C_4: PCA9848@0x71[ch2]: ADC121C x4 */
-		fpga_i2c30: i2c@30 {
-			compatible = "nxp,fpga-i2c";
-			reg = <30>;
-			nxp,i2c-bus-nr = <30>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <2>;          /* ch2 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			adc0: adc@50 { compatible = "ti,adc121c021"; reg = <0x50>; };
-			adc1: adc@51 { compatible = "ti,adc121c021"; reg = <0x51>; };
-			adc2: adc@52 { compatible = "ti,adc121c021"; reg = <0x52>; };
-			adc3: adc@56 { compatible = "ti,adc121c021"; reg = <0x56>; };
-		};
-
-		/* I2C_4: PCA9848@0x71[ch4]: LT7182S x5 (P1V5_RET2/3, P1V5_RET0/1, P1V8_RET, P0V8_RET0) */
-		fpga_i2c31: i2c@31 {
-			compatible = "nxp,fpga-i2c";
-			reg = <31>;
-			nxp,i2c-bus-nr = <31>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <4>;          /* ch4 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			lt7182s_41: regulator@41 { compatible = "lltc,lt7182s"; reg = <0x41>; }; /* P1V5_RET2_VDDIO / P1V5_RET3_VDDIO */
-			lt7182s_45: regulator@45 { compatible = "lltc,lt7182s"; reg = <0x45>; }; /* P1V5_RET0_VDDIO / P1V5_RET1_VDDIO */
-			lt7182s_49: regulator@49 { compatible = "lltc,lt7182s"; reg = <0x49>; }; /* P1V8_RET_VDDIO */
-			lt7182s_42a: regulator@42 { compatible = "lltc,lt7182s"; reg = <0x42>; }; /* P0V8_RET0_DVDD */
-			lt7182s_44a: regulator@44 { compatible = "lltc,lt7182s"; reg = <0x44>; }; /* P0V8_RET0_AVDD */
-		};
-
-		/* I2C_4: PCA9848@0x71[ch5]: LT7182S x2 (P0V8_RET1) */
-		fpga_i2c32: i2c@32 {
-			compatible = "nxp,fpga-i2c";
-			reg = <32>;
-			nxp,i2c-bus-nr = <32>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <5>;          /* ch5 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			lt7182s_42b: regulator@42 { compatible = "lltc,lt7182s"; reg = <0x42>; }; /* P0V8_RET1_DVDD */
-			lt7182s_44b: regulator@44 { compatible = "lltc,lt7182s"; reg = <0x44>; }; /* P0V8_RET1_AVDD */
-		};
-
-		/* I2C_4: PCA9848@0x71[ch6]: LT7182S x2 (P0V8_RET2) */
-		fpga_i2c33: i2c@33 {
-			compatible = "nxp,fpga-i2c";
-			reg = <33>;
-			nxp,i2c-bus-nr = <33>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <6>;          /* ch6 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			lt7182s_42c: regulator@42 { compatible = "lltc,lt7182s"; reg = <0x42>; }; /* P0V8_RET2_DVDD */
-			lt7182s_44c: regulator@44 { compatible = "lltc,lt7182s"; reg = <0x44>; }; /* P0V8_RET2_AVDD */
-		};
-
-		/* I2C_4: PCA9848@0x71[ch7]: LT7182S x2 (P0V8_RET3) */
-		fpga_i2c34: i2c@34 {
-			compatible = "nxp,fpga-i2c";
-			reg = <34>;
-			nxp,i2c-bus-nr = <34>;
-			mux = <0x71>;                /* PCA9848@0x71 */
-			mux-channels = <7>;          /* ch7 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			lt7182s_42d: regulator@42 { compatible = "lltc,lt7182s"; reg = <0x42>; }; /* P0V8_RET3_DVDD */
-			lt7182s_44d: regulator@44 { compatible = "lltc,lt7182s"; reg = <0x44>; }; /* P0V8_RET3_AVDD */
-		};
-
-		/*
-		 * -- Virtual I2C bus 5 - Muxed sensors (TCA9545A@0x72) --
-		 *
-		 * direct: 24LC256@0x53 SAC FRU, PCA9555PW@0x4a
-		 * TCA9545A@0x72 ch0: PCA9555PW@0x46, TMP75AID@0x4a,0x4b, 24LC256@0x50 VPDB FRU
-		 * TCA9545A@0x72 ch1: LTC4287@0x11, BMR350@0x66..0x69
-		 * TCA9545A@0x72 ch2: PCA9555PW@0x46, TMP75AID@0x4a,0x4b, 24LC256@0x51 HPDB FRU
-		 * TCA9545A@0x72 ch3: LTC4287@0x40, LTC4287@0x42
-		 */
-
-		/* I2C_5: direct: 24LC256@0x53 (SAC FRU), PCA9555PW@0x4a */
-		fpga_i2c35: i2c@35 {
-			compatible = "nxp,fpga-i2c";
-			reg = <35>;
-			nxp,i2c-bus-nr = <35>;
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			sac_fru: eeprom@53 {
-				compatible = "atmel,24c256";
-				reg = <0x53>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-
-			i2c_io_exp_4a: gpio@4a {
-				compatible = "nxp,pca9555";
-				reg = <0x4a>;
-				gpio-controller;
-				#gpio-cells = <2>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-		};
-
-		/* I2C_5: TCA9545A@0x72[ch0]: PCA9555PW@0x46, TMP75AID@0x4a,0x4b, 24LC256@0x50 (VPDB FRU) */
-		fpga_i2c36: i2c@36 {
-			compatible = "nxp,fpga-i2c";
-			reg = <36>;
-			nxp,i2c-bus-nr = <36>;
-			mux = <0x72>;                /* TCA9545A@0x72 */
-			mux-channels = <0>;          /* ch0 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			i2c_io_exp_46a: gpio@46 {
-				compatible = "nxp,pca9555";
-				reg = <0x46>;
-				gpio-controller;
-				#gpio-cells = <2>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-
-			temp_vpdb0: temperature-sensor@4a {
-				compatible = "ti,tmp75";
-				reg = <0x4a>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-			temp_vpdb1: temperature-sensor@4b {
-				compatible = "ti,tmp75";
-				reg = <0x4b>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-
-			vpdb_fru: eeprom@50 {
-				compatible = "atmel,24c256";
+			adc0: adc@50 {
+				compatible = "ti,adc121c021";
 				reg = <0x50>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
+				nxp,reg1-address = <0x00>;	/* conversion result */
 				nxp,reg1-data-size = <2>;
-			};
-		};
-
-		/* I2C_5: TCA9545A@0x72[ch1]: LTC4287@0x11, BMR350@0x66..0x69 */
-		fpga_i2c37: i2c@37 {
-			compatible = "nxp,fpga-i2c";
-			reg = <37>;
-			nxp,i2c-bus-nr = <37>;
-			mux = <0x72>;                /* TCA9545A@0x72 */
-			mux-channels = <1>;          /* ch1 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			ltc4287_11: power-monitor@11 {
-				compatible = "lltc,ltc4287";
-				reg = <0x11>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-
-			bmr350_66: regulator@66 { compatible = "flex,bmr350"; reg = <0x66>; };
-			bmr350_67: regulator@67 { compatible = "flex,bmr350"; reg = <0x67>; };
-			bmr350_68: regulator@68 { compatible = "flex,bmr350"; reg = <0x68>; };
-			bmr350_69: regulator@69 { compatible = "flex,bmr350"; reg = <0x69>; };
-		};
-
-		/* I2C_5: TCA9545A@0x72[ch2]: PCA9555PW@0x46, TMP75AID@0x4a,0x4b, 24LC256@0x51 (HPDB FRU) */
-		fpga_i2c38: i2c@38 {
-			compatible = "nxp,fpga-i2c";
-			reg = <38>;
-			nxp,i2c-bus-nr = <38>;
-			mux = <0x72>;                /* TCA9545A@0x72 */
-			mux-channels = <2>;          /* ch2 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			i2c_io_exp_46b: gpio@46 {
-				compatible = "nxp,pca9555";
-				reg = <0x46>;
-				gpio-controller;
-				#gpio-cells = <2>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
-				nxp,reg1-data-size = <2>;
-			};
-
-			temp_hpdb0: temperature-sensor@4a {
-				compatible = "ti,tmp75";
-				reg = <0x4a>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x03>;	/* low limit */
 				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
+				nxp,reg2-min-threshold = <0x0>;
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg3-address = <0x04>;	/* high limit */
 				nxp,reg3-data-size = <2>;
+				nxp,reg3-min-threshold = <0x0>;
+				nxp,reg3-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet registers NA - VERIFY register map (value/low/high) */
 			};
-			temp_hpdb1: temperature-sensor@4b {
-				compatible = "ti,tmp75";
-				reg = <0x4b>;
-				nxp,reg1-address = <0x00>;
-				nxp,reg1-data-size = <2>;
-				nxp,reg2-address = <0x02>;
-				nxp,reg2-data-size = <2>;
-				nxp,reg3-address = <0x03>;
-				nxp,reg3-data-size = <2>;
-			};
-
-			hpdb_fru: eeprom@51 {
-				compatible = "atmel,24c256";
+			adc1: adc@51 {
+				compatible = "ti,adc121c021";
 				reg = <0x51>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
+				nxp,reg1-address = <0x00>;	/* conversion result */
 				nxp,reg1-data-size = <2>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x03>;	/* low limit */
+				nxp,reg2-data-size = <2>;
+				nxp,reg2-min-threshold = <0x0>;
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg3-address = <0x04>;	/* high limit */
+				nxp,reg3-data-size = <2>;
+				nxp,reg3-min-threshold = <0x0>;
+				nxp,reg3-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet registers NA - VERIFY register map (value/low/high) */
 			};
-		};
-
-		/* I2C_5: TCA9545A@0x72[ch3]: LTC4287@0x40, LTC4287@0x42 */
-		fpga_i2c39: i2c@39 {
-			compatible = "nxp,fpga-i2c";
-			reg = <39>;
-			nxp,i2c-bus-nr = <39>;
-			mux = <0x72>;                /* TCA9545A@0x72 */
-			mux-channels = <3>;          /* ch3 */
-			#address-cells = <1>;
-			#size-cells = <0>;
-
-			ltc4287_40: power-monitor@40 {
-				compatible = "lltc,ltc4287";
-				reg = <0x40>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
+			adc2: adc@52 {
+				compatible = "ti,adc121c021";
+				reg = <0x52>;
+				nxp,reg1-address = <0x00>;	/* conversion result */
 				nxp,reg1-data-size = <2>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x03>;	/* low limit */
+				nxp,reg2-data-size = <2>;
+				nxp,reg2-min-threshold = <0x0>;
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg3-address = <0x04>;	/* high limit */
+				nxp,reg3-data-size = <2>;
+				nxp,reg3-min-threshold = <0x0>;
+				nxp,reg3-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet registers NA - VERIFY register map (value/low/high) */
 			};
-
-			ltc4287_42: power-monitor@42 {
-				compatible = "lltc,ltc4287";
-				reg = <0x42>;
-				nxp,reg1-address = <0x3333>;	/* TODO: placeholder - real reg TBD */
+			adc3: adc@56 {
+				compatible = "ti,adc121c021";
+				reg = <0x56>;
+				nxp,reg1-address = <0x00>;	/* conversion result */
 				nxp,reg1-data-size = <2>;
+				nxp,reg1-min-threshold = <0x0>;
+				nxp,reg1-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg2-address = <0x03>;	/* low limit */
+				nxp,reg2-data-size = <2>;
+				nxp,reg2-min-threshold = <0x0>;
+				nxp,reg2-max-threshold = <0xffff>;	/* 65535 */
+				nxp,reg3-address = <0x04>;	/* high limit */
+				nxp,reg3-data-size = <2>;
+				nxp,reg3-min-threshold = <0x0>;
+				nxp,reg3-max-threshold = <0xffff>;	/* 65535 */
+				/* sheet registers NA - VERIFY register map (value/low/high) */
 			};
 		};
 
@@ -893,6 +455,12 @@
 				nxp,reg3-address = <0x03>;	/* power register */
 				nxp,reg3-data-size = <2>;
 			};
+		};
+
+		/* -- PFR: registers virtual I2C adapter "fpga-i2c-pfr" (/dev/i2c-N) -- */
+		fpga_pfr: pfr {
+			compatible = "nxp,fpga-pfr";
+			/* no address needed */
 		};
 
 		/* -- Virtual GPIO lines ---------------------------------- */

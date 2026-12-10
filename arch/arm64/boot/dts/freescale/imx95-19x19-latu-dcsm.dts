@@ -75,13 +75,6 @@
 		reg = <0x0 0x80000000 0 0x80000000>;
 	};
 
-	fan0: pwm-fan {
-		compatible = "pwm-fan";
-		#cooling-cells = <2>;
-		pwms = <&tpm6 2 4000000 PWM_POLARITY_INVERTED>;
-		cooling-levels = <64 128 192 255>;
-	};
-
 	reserved-memory {
 		#address-cells = <2>;
 		#size-cells = <2>;
@@ -276,6 +269,7 @@
 
 	sound-wm8962 {
 		compatible = "fsl,imx-audio-wm8962";
+		status = "disabled";
 		pinctrl-names = "default";
 		pinctrl-0 = <&pinctrl_hp>;
 		model = "wm8962-audio";
@@ -363,6 +357,19 @@
 		regulator-min-microvolt = <3300000>;
 		regulator-always-on;
 	};
+
+  /* BIOS_MUX_IN1_IN2: SD3_CMD = GPIO3_21
+   * Drive HIGH to route BMC_SPI5 path through U15 mux to BIOS ROM.
+   */
+  reg_bios_mux_sel: regulator-bios-mux-sel {
+    compatible = "regulator-fixed";
+    regulator-name = "bios-mux-sel";
+    gpio = <&gpio3 21 GPIO_ACTIVE_HIGH>;
+    enable-active-high;
+    regulator-always-on;
+    pinctrl-names = "default";
+    pinctrl-0 = <&pinctrl_bios_mux_sel>;
+  };
 
 };
 
@@ -523,8 +530,6 @@
 		#interrupt-cells = <2>;
 		interrupt-parent = <&gpio2>;
 		interrupts = <18 IRQ_TYPE_LEVEL_LOW>;
-		pinctrl-names = "default";
-		pinctrl-0 = <&pinctrl_i2c4_pcal6408>;
 		vcc-supply = <&reg_3p3v>;
 	};
 };
@@ -641,6 +646,29 @@
 
 	bluetooth {
 		compatible = "nxp,88w8987-bt";
+	};
+};
+
+&lpspi5 {
+	num-cs = <1>;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&pinctrl_lpspi5>;
+	pinctrl-1 = <&pinctrl_lpspi5_sleep>;
+	status = "okay";
+  vcc-supply = <&reg_bios_mux_sel>;
+
+	/*
+	 * BMC_SPI5_{CS0,CLK_R,SOUT,SIN} -> LSF0204D level translator (3V3 -> 1V8)
+	 * -> BIOS ROM mux (select owned by the CPLD) -> MX25U25641G NOR flash.
+	 * The flash is shared with the HPM server; no partitions are defined
+	 * here. Linux must only access it while the CPLD routes the mux to BMC.
+	 */
+	spi5_nor: flash@0 {
+		compatible = "jedec,spi-nor";	/* Macronix MX25U25641G, probed via SFDP */
+		reg = <0>;
+		spi-max-frequency = <25000000>;
+		spi-tx-bus-width = <1>;
+		spi-rx-bus-width = <1>;
 	};
 };
 
@@ -766,25 +794,6 @@
 			  <&scmi_clk IMX95_CLK_AUDIOPLL1>,
 			  <&scmi_clk IMX95_CLK_AUDIOPLL2>,
 			  <&scmi_clk IMX95_CLK_SAI1>;
-	assigned-clock-parents = <0>, <0>, <0>, <0>,
-				 <&scmi_clk IMX95_CLK_AUDIOPLL1>;
-	assigned-clock-rates = <3932160000>,
-			       <3612672000>, <393216000>,
-			       <361267200>, <12288000>;
-	fsl,sai-mclk-direction-output;
-	status = "okay";
-};
-
-&sai3 {
-	#sound-dai-cells = <0>;
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&pinctrl_sai3>;
-	pinctrl-1 = <&pinctrl_sai3_sleep>;
-	assigned-clocks = <&scmi_clk IMX95_CLK_AUDIOPLL1_VCO>,
-			  <&scmi_clk IMX95_CLK_AUDIOPLL2_VCO>,
-			  <&scmi_clk IMX95_CLK_AUDIOPLL1>,
-			  <&scmi_clk IMX95_CLK_AUDIOPLL2>,
-			  <&scmi_clk IMX95_CLK_SAI3>;
 	assigned-clock-parents = <0>, <0>, <0>, <0>,
 				 <&scmi_clk IMX95_CLK_AUDIOPLL1>;
 	assigned-clock-rates = <3932160000>,
@@ -944,15 +953,16 @@
 		>;
 	};
 
+  pinctrl_bios_mux_sel: bios-mux-selgrp {
+    fsl,pins = <
+      /* SD3_CMD = GPIO3_21 → BIOS_MUX_IN1_IN2 */
+      IMX95_PAD_SD3_CMD__GPIO3_IO_BIT21               0x31e
+    >;
+  };
+
 	pinctrl_hp: hpgrp {
 		fsl,pins = <
 			IMX95_PAD_GPIO_IO11__GPIO2_IO_BIT11		0x31e
-		>;
-	};
-
-	pinctrl_i2c4_pcal6408: i2c4pcal6498grp {
-		fsl,pins = <
-			IMX95_PAD_GPIO_IO18__GPIO2_IO_BIT18			0x31e
 		>;
 	};
 
@@ -1008,6 +1018,24 @@
 		fsl,pins = <
 			IMX95_PAD_GPIO_IO08__LPI2C7_SDA			0x40000b9e
 			IMX95_PAD_GPIO_IO09__LPI2C7_SCL			0x40000b9e
+		>;
+	};
+
+	pinctrl_lpspi5: lpspi5grp {
+		fsl,pins = <
+			IMX95_PAD_GPIO_IO18__LPSPI5_PCS0		0x39e
+			IMX95_PAD_GPIO_IO19__LPSPI5_SIN			0x39e
+			IMX95_PAD_GPIO_IO20__LPSPI5_SOUT		0x39e
+			IMX95_PAD_GPIO_IO21__LPSPI5_SCK			0x39e
+		>;
+	};
+
+	pinctrl_lpspi5_sleep: lpspi5sleepgrp {
+		fsl,pins = <
+			IMX95_PAD_GPIO_IO18__GPIO2_IO_BIT18		0x51e
+			IMX95_PAD_GPIO_IO19__GPIO2_IO_BIT19		0x51e
+			IMX95_PAD_GPIO_IO20__GPIO2_IO_BIT20		0x51e
+			IMX95_PAD_GPIO_IO21__GPIO2_IO_BIT21		0x51e
 		>;
 	};
 
@@ -1079,35 +1107,9 @@
 		>;
 	};
 
-	pinctrl_sai3: sai3grp {
-		fsl,pins = <
-			IMX95_PAD_GPIO_IO17__SAI3_MCLK				0x31e
-			IMX95_PAD_GPIO_IO16__SAI3_TX_BCLK			0x31e
-			IMX95_PAD_GPIO_IO26__SAI3_TX_SYNC			0x31e
-			IMX95_PAD_GPIO_IO20__SAI3_RX_DATA_BIT0			0x31e
-			IMX95_PAD_GPIO_IO21__SAI3_TX_DATA_BIT0			0x31e
-		>;
-	};
-
-	pinctrl_sai3_sleep: sai3sleepgrp {
-		fsl,pins = <
-			IMX95_PAD_GPIO_IO17__GPIO2_IO_BIT17			0x51e
-			IMX95_PAD_GPIO_IO16__GPIO2_IO_BIT16			0x51e
-			IMX95_PAD_GPIO_IO26__GPIO2_IO_BIT26			0x51e
-			IMX95_PAD_GPIO_IO20__GPIO2_IO_BIT20			0x51e
-			IMX95_PAD_GPIO_IO21__GPIO2_IO_BIT21			0x51e
-		>;
-	};
-
 	pinctrl_tpm3: tpm3grp {
 		fsl,pins = <
 			IMX95_PAD_GPIO_IO12__TPM3_CH2			0x51e
-		>;
-	};
-
-	pinctrl_tpm6: tpm6grp {
-		fsl,pins = <
-			IMX95_PAD_GPIO_IO19__TPM6_CH2			0x51e
 		>;
 	};
 
@@ -1256,56 +1258,8 @@
 	};
 };
 
-&thermal_zones {
-	a55-thermal {
-		trips {
-			atrip2: trip2 {
-				temperature = <55000>;
-				hysteresis = <2000>;
-				type = "active";
-			};
-
-			atrip3: trip3 {
-				temperature = <65000>;
-				hysteresis = <2000>;
-				type = "active";
-			};
-
-			atrip4: trip4 {
-				temperature = <75000>;
-				hysteresis = <2000>;
-				type = "active";
-			};
-		};
-
-		cooling-maps {
-			map1 {
-				trip = <&atrip2>;
-				cooling-device = <&fan0 0 1>;
-			};
-
-			map2 {
-				trip = <&atrip3>;
-				cooling-device = <&fan0 1 2>;
-			};
-
-			map3 {
-				trip = <&atrip4>;
-				cooling-device = <&fan0 2 3>;
-			};
-		};
-	};
-};
-
 &mali {
 	protected-memory-allocator = <&mali_pma>;
-};
-
-&tpm6 {
-	pinctrl-names = "default";
-	pinctrl-0 = <&pinctrl_tpm6>;
-	pwm-rst;
-	status = "okay";
 };
 
 &vpuctrl {
@@ -1345,4 +1299,29 @@
 		ngpios = <128>;
 		clock-frequency = <46875>;
 	};
+};
+&ethphy0 {
+    /delete-property/ reset-gpios;
+    /delete-property/ reset-assert-us;
+    /delete-property/ reset-deassert-us;
+};
+
+
+&lpi2c5 {
+    /delete-node/ gpio@21;
+};
+
+
+&reg_serdes_en {
+    /delete-property/ gpio;
+};
+
+
+&reg_aqr_stby {
+    /delete-property/ gpio;
+};
+
+
+&reg_aqr_en {
+    /delete-property/ gpio;
 };
